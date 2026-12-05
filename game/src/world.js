@@ -5,9 +5,9 @@
 // (sounds, announcements) without the world knowing about screens or sound.
 // Nothing here allocates after createWorld returns, except log lines.
 import {
-  ANOMALY_DRAIN, ANOMALY_RANGE, ASTEROID_HIT, ASTEROIDS, BEACON, FIELD, PLANETS,
-  REFUEL_HOME, REFUEL_MAX_SPEED, REFUEL_RATE_HOME, REFUEL_RATE_STATION, REFUEL_STATION,
-  RELIC_TEXT, RING_ROCKS, SCAN_RANGE, SHIP, UPGRADES,
+  ANOMALY_DRAIN, ANOMALY_RANGE, ASTEROID_HIT, ASTEROIDS, BEACON, FIELD, FUEL_U_PER_FUEL,
+  PLANETS, RANGE_PER_FUEL, REFUEL_HOME, REFUEL_MAX_SPEED, REFUEL_RATE_HOME,
+  REFUEL_RATE_STATION, REFUEL_STATION, RELIC_TEXT, RING_ROCKS, SCAN_RANGE, SHIP, UPGRADES,
 } from './config.js';
 import { randomRange } from './random.js';
 
@@ -20,6 +20,22 @@ export const EVENT_REFUEL = 32;
 
 const LOG_MAX = 6;
 const PARTICLES_MAX = 140;
+const TRAIL_MAX = 48;
+
+/**
+ * Perkiraan biaya fuel (V2): jarak dibagi laju kaki terboros (27u/fuel,
+ * lihat FUEL_U_PER_FUEL) ditambah biaya pindaian di tujuan. Dipakai label
+ * biaya ke target, banner "rute baru", dan log — satu angka yang sama di
+ * mana-mana, jadi pemain bisa percaya labelnya.
+ */
+export function fuelCostFor(dist, scanSeconds) {
+  return Math.ceil(dist / FUEL_U_PER_FUEL) + Math.ceil((scanSeconds || 0) * SHIP.scanDrain);
+}
+
+/** Lingkar jangkauan di sekitar kapal (V2): fuel × 13u — pergi + cadangan pulang. */
+export function rangeRadius(fuel) {
+  return fuel * RANGE_PER_FUEL;
+}
 
 function dist(ax, ay, bx, by) {
   const dx = bx - ax;
@@ -44,15 +60,23 @@ export function createWorld(random) {
   for (let i = 0; i < PARTICLES_MAX; i += 1) {
     particles.push({ active: false, x: 0, y: 0, vx: 0, vy: 0, life: 0, max: 1, size: 2, color: '#ffffff' });
   }
+  // Jejak kapal (V2): posisi kapal tiap 2 langkah, cincin 48 titik (~1,6 detik
+  // terbang) — digambar sebagai garis yang memudar, jadi jejak thrust dan
+  // drift terbaca di gambar diam. Prealokasi seperti partikel: tidak ada
+  // alokasi baru setelah createWorld.
+  const trail = [];
+  for (let i = 0; i < TRAIL_MAX; i += 1) {
+    trail.push({ x: 0, y: 0 });
+  }
   const state = {
-    ship, planets, asteroids, particles,
+    ship, planets, asteroids, particles, trail,
+    trailHead: 0, trailCount: 0, trailTick: 0,
     fuel: SHIP.fuelMax, fuelMax: SHIP.fuelMax,
     hull: SHIP.hullMax, hullMax: SHIP.hullMax,
     he3: 0, relics: 0, scannedCount: 0,
     upgrades: { tank: 1, scanner: 1, hull: 1 },
     scan: null, // { planet, progress }
-    result: null, // { title, lines, until } — the scan-result card
-    banner: null, // { title, sub, until } — the big discovery pop-up
+    banner: null, // { title, sub, until } — the one discovery banner (V2: edge strip)
     log: [],
     beacon: { revealed: false, x: BEACON.x, y: BEACON.y, r: BEACON.r },
     over: null, // 'win' | 'lose-fuel' | 'lose-hull'
@@ -102,7 +126,9 @@ export function createWorld(random) {
       p.x = bx; p.y = by;
       p.vx = Math.cos(a) * s + ship.vx * 0.4;
       p.vy = Math.sin(a) * s + ship.vy * 0.4;
-      p.max = 0.35 + random() * 0.25; p.life = p.max;
+      // V2: exhaust hidup ~2x lebih lama (0,6-1,1 dtk) supaya jejak thrust
+      // tetap terbaca di gambar diam, bukan cuma saat gerak.
+      p.max = 0.6 + random() * 0.5; p.life = p.max;
       p.size = 2 + random() * 3;
       p.color = random() < 0.5 ? '#ffb347' : '#ff7a3d';
     }
@@ -149,6 +175,9 @@ export function createWorld(random) {
       a.ring = 3;
     }
     for (const p of particles) p.active = false;
+    state.trailHead = 0;
+    state.trailCount = 0;
+    state.trailTick = 0;
     state.fuelMax = SHIP.fuelMax;
     state.hullMax = SHIP.hullMax;
     state.fuel = state.fuelMax;
@@ -158,7 +187,6 @@ export function createWorld(random) {
     state.scannedCount = 0;
     state.upgrades = { tank: 1, scanner: 1, hull: 1 };
     state.scan = null;
-    state.result = null;
     state.banner = null;
     state.log = [];
     state.beacon = { revealed: false, x: BEACON.x, y: BEACON.y, r: BEACON.r };
@@ -179,6 +207,28 @@ export function createWorld(random) {
     state.scan = { planet, progress: 0 };
   }
 
+  /**
+   * Tujuan berikutnya setelah satu pindaian selesai: beacon kalau ketiga
+   * relic sudah ketemu, kalau tidak planet yang belum dipindai dan paling
+   * dekat — lengkap dengan jarak dan perkiraan biaya fuel. Hasil pindaian
+   * yang mengubah rute (V2 #2) dibaca pemain dari baris ini, bukan ditebak.
+   */
+  function nextDestination() {
+    if (state.relics >= 3) {
+      const d = dist(ship.x, ship.y, state.beacon.x, state.beacon.y);
+      return { name: 'Ancient Beacon', dist: Math.round(d), cost: fuelCostFor(d, 0) };
+    }
+    let best = null;
+    let bestD = Infinity;
+    for (let i = 0; i < planets.length; i += 1) {
+      if (planets[i].scanned) continue;
+      const d = dist(ship.x, ship.y, planets[i].x, planets[i].y);
+      if (d < bestD) { bestD = d; best = planets[i]; }
+    }
+    if (best === null) return null;
+    return { name: best.name, dist: Math.round(bestD), cost: fuelCostFor(bestD, best.scanTime) };
+  }
+
   function finishScan() {
     const planet = state.scan.planet;
     state.scan = null;
@@ -186,37 +236,45 @@ export function createWorld(random) {
     planet.scanFlash = 1;
     state.scannedCount += 1;
     state.he3 += planet.he3;
-    const lines = [`Helium-3  +${planet.he3}`, planet.found];
-    let title = `HASIL PINDAIAN — ${planet.name.toUpperCase()}`;
     if (planet.relic) {
       state.relics += 1;
-      lines.push(RELIC_TEXT[planet.id]);
-      title = `◈ RELIK DITEMUKAN — ${planet.name.toUpperCase()}`;
-      state.banner = {
-        title: '◈ RELIK DITEMUKAN',
-        sub: `${RELIC_TEXT[planet.id]} — Beacon terungkap ${state.relics}/3`,
-        until: state.elapsed + 9,
-      };
       log(RELIC_TEXT[planet.id]);
       if (state.relics >= 3) {
         state.beacon.revealed = true;
         state.target = -1;
+        const next = nextDestination();
         log('✦ BEACON KUNO terungkap — menuju koordinat emas!');
+        if (next !== null) log(`→ Beacon: ${next.dist}u · ⛽ ~${next.cost}`);
         state.banner = {
           title: '✦ BEACON KUNO TERUNGKAP',
-          sub: 'Tiga relic menyatu — terbang ke penanda emas di timur laut!',
+          sub: next !== null
+            ? `Tiga relic menyatu — Beacon ${next.dist}u · ⛽ ~${next.cost}`
+            : 'Tiga relic menyatu — terbang ke penanda emas!',
+          until: state.elapsed + 9,
+        };
+      } else {
+        const next = nextDestination();
+        if (next !== null) log(`→ Rute baru: ${next.name} — ${next.dist}u · ⛽ ~${next.cost}`);
+        state.banner = {
+          title: '◈ RELIK DITEMUKAN',
+          sub: next !== null
+            ? `${RELIC_TEXT[planet.id]} — Rute baru: ${next.name} ${next.dist}u · ⛽ ~${next.cost}`
+            : `${RELIC_TEXT[planet.id]} — Beacon terungkap ${state.relics}/3`,
           until: state.elapsed + 9,
         };
       }
     } else {
+      const next = nextDestination();
+      if (next !== null) log(`→ Rute baru: ${next.name} — ${next.dist}u · ⛽ ~${next.cost}`);
       state.banner = {
         title: `✦ ${planet.name.toUpperCase()} DIPINDAI`,
-        sub: `Helium-3 +${planet.he3} — ${planet.found}`,
+        sub: next !== null
+          ? `Helium-3 +${planet.he3} — Rute baru: ${next.name} ${next.dist}u · ⛽ ~${next.cost}`
+          : `Helium-3 +${planet.he3} — ${planet.found}`,
         until: state.elapsed + 6,
       };
     }
     log(`✦ ${planet.name} dipindai — He-3 +${planet.he3}`);
-    state.result = { title, lines, until: state.elapsed + 5 };
     burst(planet.x, planet.y, planet.accent, 26, 130);
     return planet.relic ? EVENT_SCAN | EVENT_RELIC : EVENT_SCAN;
   }
@@ -302,6 +360,15 @@ export function createWorld(random) {
     }
     ship.x += ship.vx * dt;
     ship.y += ship.vy * dt;
+    // Jejak kapal (V2): catat posisi tiap 2 langkah ke cincin trail.
+    state.trailTick += 1;
+    if (state.trailTick % 2 === 0) {
+      const slot = state.trail[state.trailHead];
+      slot.x = ship.x;
+      slot.y = ship.y;
+      state.trailHead = (state.trailHead + 1) % TRAIL_MAX;
+      if (state.trailCount < TRAIL_MAX) state.trailCount += 1;
+    }
     if (ship.x < 18) { ship.x = 18; ship.vx = Math.abs(ship.vx) * 0.5; }
     if (ship.x > FIELD.width - 18) { ship.x = FIELD.width - 18; ship.vx = -Math.abs(ship.vx) * 0.5; }
     if (ship.y < 18) { ship.y = 18; ship.vy = Math.abs(ship.vy) * 0.5; }

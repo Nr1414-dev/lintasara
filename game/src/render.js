@@ -1,10 +1,12 @@
 // Drawing only: the world's state and the current screen in, pixels out. The
 // 1280x720 playfield is scaled to fit the window and centred, the margin filled
-// with the backdrop colour. Nebula, eight distinct places, the survey ship with
-// its upgrade silhouette, HUD, discovery log, minimap and the end panels — all
-// canvas 2D, no images, no network.
+// with the backdrop colour. A camera follows the ship and zooms (V2): the world
+// is painted through the camera, the HUD in screen space on top. Nebula, eight
+// distinct places, the survey ship with its upgrade silhouette, HUD, discovery
+// log, minimap and the end panels — all canvas 2D, no images, no network.
 import { BEACON, FIELD, FONT, LOW_FUEL, PALETTE, UPGRADES } from './config.js';
 import { createRandom } from './random.js';
+import { fuelCostFor, rangeRadius } from './world.js';
 
 export const SCREEN_TITLE = 'title';
 export const SCREEN_PLAY = 'play';
@@ -12,14 +14,23 @@ export const SCREEN_PAUSED = 'paused';
 export const SCREEN_WIN = 'win';
 export const SCREEN_LOSE = 'lose';
 
-const LOG_W = 336;
-const LOG_H = 168;
+const LOG_W = 360;
+const LOG_H = 176;
 const MAP_W = 208;
 const MAP_H = 118;
+
+/** The ship is drawn 1.35x its collision radius (V2 #4): at zoom 1.0 it reads
+ * as a ship, not a speck, and at close-up zoom it fills the frame. */
+const SHIP_DRAW_SCALE = 1.35;
 
 export function createRenderer(canvas) {
   const context = canvas.getContext('2d');
   const view = { scale: 1, x: 0, y: 0 };
+  // The camera (V2 #4): what the world is framed through. Shots snap it to a
+  // fixed framing; live play lerps it after the ship. zoom 1.0 shows the whole
+  // field, 1.6 a close-up. The centre is clamped so the view never leaves the
+  // field — a framed planet is never cut by the edge.
+  const camera = { cx: FIELD.width / 2, cy: FIELD.height / 2, zoom: 1 };
 
   // Fixed starfield and nebula, from a fixed seed so every run paints the same sky.
   const rng = createRandom(20261204);
@@ -56,6 +67,86 @@ export function createRenderer(canvas) {
     view.scale = Math.min(width / FIELD.width, height / FIELD.height);
     view.x = (width - FIELD.width * view.scale) / 2;
     view.y = (height - FIELD.height * view.scale) / 2;
+  }
+
+  /** Clamp a camera centre so its view stays inside the field. */
+  function clampCamera(cx, cy, zoom) {
+    const hw = FIELD.width / 2 / zoom;
+    const hh = FIELD.height / 2 / zoom;
+    return {
+      cx: Math.max(hw, Math.min(FIELD.width - hw, cx)),
+      cy: Math.max(hh, Math.min(FIELD.height - hh, cy)),
+    };
+  }
+
+  /** Snap the camera to a fixed framing (screenshot scenes). */
+  function setCamera(cx, cy, zoom) {
+    const c = clampCamera(cx, cy, zoom);
+    camera.cx = c.cx;
+    camera.cy = c.cy;
+    camera.zoom = zoom;
+  }
+
+  /** Follow the ship in live play: zoom 1.35 on the ship, map view on the
+   * title screen. The lerp is smooth but the shots never use it (they snap). */
+  function followCamera(state, screen, dt) {
+    let tx;
+    let ty;
+    let tz;
+    if (screen === SCREEN_TITLE) {
+      tx = FIELD.width / 2; ty = FIELD.height / 2; tz = 1;
+    } else {
+      tx = state.ship.x; ty = state.ship.y; tz = 1.35;
+    }
+    const k = Math.min(1, dt * 3);
+    camera.cx += (tx - camera.cx) * k;
+    camera.cy += (ty - camera.cy) * k;
+    camera.zoom += (tz - camera.zoom) * k;
+    const c = clampCamera(camera.cx, camera.cy, camera.zoom);
+    camera.cx = c.cx;
+    camera.cy = c.cy;
+  }
+
+  /** World-space transform through the camera, on top of the fit-to-window. */
+  function applyWorldTransform() {
+    const s = view.scale * camera.zoom;
+    context.setTransform(
+      s, 0, 0, s,
+      view.x + view.scale * (FIELD.width / 2 - camera.cx * camera.zoom),
+      view.y + view.scale * (FIELD.height / 2 - camera.cy * camera.zoom),
+    );
+    viewWorld = {
+      left: camera.cx - FIELD.width / 2 / camera.zoom,
+      top: camera.cy - FIELD.height / 2 / camera.zoom,
+      right: camera.cx + FIELD.width / 2 / camera.zoom,
+      bottom: camera.cy + FIELD.height / 2 / camera.zoom,
+    };
+  }
+
+  /** Screen-space transform (HUD): the old fit-to-window, no camera. */
+  function applyScreenTransform() {
+    context.setTransform(view.scale, 0, 0, view.scale, view.x, view.y);
+  }
+
+  /** The world rect the camera currently shows, in field coordinates — used
+   * to skip places whose centre is off-frame (V2 #5): a place half out of the
+   * frame reads as a defect, a place fully out is simply not there. */
+  let viewWorld = { left: 0, top: 0, right: FIELD.width, bottom: FIELD.height };
+  function wrapText(value, maxW, size, weight) {
+    context.font = `${weight ? `${weight} ` : ''}${size}px ${FONT}`;
+    const words = String(value).split(' ');
+    const lines = [];
+    let line = '';
+    for (const word of words) {
+      const test = line === '' ? word : `${line} ${word}`;
+      if (context.measureText(test).width <= maxW || line === '') line = test;
+      else {
+        lines.push(line);
+        line = word;
+      }
+    }
+    if (line !== '') lines.push(line);
+    return lines;
   }
 
   function bar(x, y, w, h, frac, color, bg) {
@@ -123,8 +214,88 @@ export function createRenderer(canvas) {
     context.restore();
   }
 
+  /** The planet's own surface, clipped to its disc: ocean swells, ice cracks,
+   * desert dunes, gas bands, craters, deep-sea arcs. One function, used both
+   * for the charted surface and — dimmed and fogged — for the uncharted one
+   * (V2 #1), so a place is recognisable before it is scanned. */
+  function drawPlanetSurface(p) {
+    const { x, y, r } = p;
+    disc(x, y, r, p.base);
+    if (p.kind === 'ocean') {
+      context.fillStyle = 'rgba(255,255,255,0.25)';
+      for (let i = 0; i < 3; i += 1) {
+        context.beginPath();
+        context.ellipse(x - r * 0.4 + i * r * 0.3, y - r * 0.5 + i * r * 0.35, r * 0.55, r * 0.14, -0.4, 0, Math.PI * 2);
+        context.fill();
+      }
+      context.fillStyle = '#0d5c52';
+      context.beginPath();
+      context.ellipse(x + r * 0.25, y + r * 0.3, r * 0.5, r * 0.3, 0.3, 0, Math.PI * 2);
+      context.fill();
+    } else if (p.kind === 'ice') {
+      context.strokeStyle = 'rgba(255,255,255,0.8)';
+      context.lineWidth = 2;
+      for (let i = 0; i < 4; i += 1) {
+        context.beginPath();
+        context.moveTo(x - r + i * r * 0.5, y - r * 0.6);
+        context.lineTo(x - r * 0.5 + i * r * 0.4, y + r * 0.7);
+        context.stroke();
+      }
+      disc(x, y - r * 0.75, r * 0.35, '#ffffff');
+    } else if (p.kind === 'desert') {
+      context.fillStyle = p.accent;
+      for (let i = 0; i < 3; i += 1) {
+        context.beginPath();
+        context.ellipse(x, y - r * 0.5 + i * r * 0.5, r * 0.95, r * 0.16, 0, 0, Math.PI * 2);
+        context.fill();
+      }
+      context.fillStyle = '#8a5a1d';
+      context.beginPath();
+      context.arc(x - r * 0.4, y + r * 0.25, r * 0.12, 0, Math.PI * 2);
+      context.arc(x + r * 0.3, y - r * 0.1, r * 0.09, 0, Math.PI * 2);
+      context.fill();
+    } else if (p.kind === 'giant') {
+      const bands = [p.base, p.accent, '#5a3fb0', '#e8b06a', p.base, '#6a4fc0'];
+      for (let i = 0; i < bands.length; i += 1) {
+        context.fillStyle = bands[i];
+        context.fillRect(x - r, y - r + (i * 2 * r) / bands.length, r * 2, (2 * r) / bands.length + 1);
+      }
+      context.fillStyle = '#ff8a5a';
+      context.beginPath();
+      context.ellipse(x + r * 0.35, y + r * 0.25, r * 0.22, r * 0.13, 0, 0, Math.PI * 2);
+      context.fill();
+    } else if (p.kind === 'moon') {
+      context.fillStyle = 'rgba(0,0,0,0.25)';
+      const craters = [[-0.35, -0.2, 0.2], [0.3, 0.25, 0.26], [0.05, -0.45, 0.14], [-0.1, 0.45, 0.16]];
+      for (const [cx, cy, cr] of craters) {
+        context.beginPath();
+        context.arc(x + cx * r, y + cy * r, cr * r, 0, Math.PI * 2);
+        context.fill();
+      }
+    } else if (p.kind === 'water') {
+      context.strokeStyle = 'rgba(255,255,255,0.35)';
+      context.lineWidth = 2;
+      for (let i = 0; i < 3; i += 1) {
+        context.beginPath();
+        context.arc(x, y - r * 0.4 + i * r * 0.4, r * (0.5 + i * 0.12), Math.PI * 1.15, Math.PI * 1.85);
+        context.stroke();
+      }
+      disc(x, y - r * 0.85, r * 0.22, '#cfe9ff');
+    }
+    // Shade: night side on the lower right.
+    const shade = context.createRadialGradient(x + r * 0.5, y + r * 0.5, r * 0.2, x + r * 0.4, y + r * 0.4, r * 1.4);
+    shade.addColorStop(0, 'rgba(0,0,10,0.35)');
+    shade.addColorStop(1, 'rgba(0,0,10,0)');
+    context.fillStyle = shade;
+    context.fillRect(x - r, y - r, r * 2, r * 2);
+  }
+
   function drawPlanet(p, t) {
     const { x, y, r } = p;
+    // Off-frame by centre (V2 #5): a place whose centre is outside the view
+    // is not drawn at all — no half-disc at the edge, no orphan label, no
+    // stray ring arc from a planet the frame does not contain.
+    if (x < viewWorld.left || x > viewWorld.right || y < viewWorld.top || y > viewWorld.bottom) return;
     // Atmosphere glow.
     const glow = context.createRadialGradient(x, y, r * 0.7, x, y, r * 1.5);
     glow.addColorStop(0, p.accent);
@@ -139,76 +310,7 @@ export function createRenderer(canvas) {
     } else if (p.kind === 'anomaly') {
       drawAnomaly(p, t);
     } else if (p.scanned) {
-      clipped(x, y, r, () => {
-        disc(x, y, r, p.base);
-        if (p.kind === 'ocean') {
-          context.fillStyle = 'rgba(255,255,255,0.25)';
-          for (let i = 0; i < 3; i += 1) {
-            context.beginPath();
-            context.ellipse(x - r * 0.4 + i * r * 0.3, y - r * 0.5 + i * r * 0.35, r * 0.55, r * 0.14, -0.4, 0, Math.PI * 2);
-            context.fill();
-          }
-          context.fillStyle = '#0d5c52';
-          context.beginPath();
-          context.ellipse(x + r * 0.25, y + r * 0.3, r * 0.5, r * 0.3, 0.3, 0, Math.PI * 2);
-          context.fill();
-        } else if (p.kind === 'ice') {
-          context.strokeStyle = 'rgba(255,255,255,0.8)';
-          context.lineWidth = 2;
-          for (let i = 0; i < 4; i += 1) {
-            context.beginPath();
-            context.moveTo(x - r + i * r * 0.5, y - r * 0.6);
-            context.lineTo(x - r * 0.5 + i * r * 0.4, y + r * 0.7);
-            context.stroke();
-          }
-          disc(x, y - r * 0.75, r * 0.35, '#ffffff');
-        } else if (p.kind === 'desert') {
-          context.fillStyle = p.accent;
-          for (let i = 0; i < 3; i += 1) {
-            context.beginPath();
-            context.ellipse(x, y - r * 0.5 + i * r * 0.5, r * 0.95, r * 0.16, 0, 0, Math.PI * 2);
-            context.fill();
-          }
-          context.fillStyle = '#8a5a1d';
-          context.beginPath();
-          context.arc(x - r * 0.4, y + r * 0.25, r * 0.12, 0, Math.PI * 2);
-          context.arc(x + r * 0.3, y - r * 0.1, r * 0.09, 0, Math.PI * 2);
-          context.fill();
-        } else if (p.kind === 'giant') {
-          const bands = [p.base, p.accent, '#5a3fb0', '#e8b06a', p.base, '#6a4fc0'];
-          for (let i = 0; i < bands.length; i += 1) {
-            context.fillStyle = bands[i];
-            context.fillRect(x - r, y - r + (i * 2 * r) / bands.length, r * 2, (2 * r) / bands.length + 1);
-          }
-          context.fillStyle = '#ff8a5a';
-          context.beginPath();
-          context.ellipse(x + r * 0.35, y + r * 0.25, r * 0.22, r * 0.13, 0, 0, Math.PI * 2);
-          context.fill();
-        } else if (p.kind === 'moon') {
-          context.fillStyle = 'rgba(0,0,0,0.25)';
-          const craters = [[-0.35, -0.2, 0.2], [0.3, 0.25, 0.26], [0.05, -0.45, 0.14], [-0.1, 0.45, 0.16]];
-          for (const [cx, cy, cr] of craters) {
-            context.beginPath();
-            context.arc(x + cx * r, y + cy * r, cr * r, 0, Math.PI * 2);
-            context.fill();
-          }
-        } else if (p.kind === 'water') {
-          context.strokeStyle = 'rgba(255,255,255,0.35)';
-          context.lineWidth = 2;
-          for (let i = 0; i < 3; i += 1) {
-            context.beginPath();
-            context.arc(x, y - r * 0.4 + i * r * 0.4, r * (0.5 + i * 0.12), Math.PI * 1.15, Math.PI * 1.85);
-            context.stroke();
-          }
-          disc(x, y - r * 0.85, r * 0.22, '#cfe9ff');
-        }
-        // Shade: night side on the lower right.
-        const shade = context.createRadialGradient(x + r * 0.5, y + r * 0.5, r * 0.2, x + r * 0.4, y + r * 0.4, r * 1.4);
-        shade.addColorStop(0, 'rgba(0,0,10,0.35)');
-        shade.addColorStop(1, 'rgba(0,0,10,0)');
-        context.fillStyle = shade;
-        context.fillRect(x - r, y - r, r * 2, r * 2);
-      });
+      clipped(x, y, r, () => drawPlanetSurface(p));
       if (p.kind === 'giant') {
         context.save();
         context.translate(x, y);
@@ -226,28 +328,69 @@ export function createRenderer(canvas) {
         context.restore();
       }
       if (p.scanFlash > 0) {
-        context.globalAlpha = p.scanFlash * 0.5;
-        ring(x, y, r + 4, '#ffffff', 3);
+        // The scan's echo: one ring still expanding off the planet.
+        const rr = r + 10 + (1 - p.scanFlash) * 140;
+        context.globalAlpha = p.scanFlash * 0.6;
+        ring(x, y, rr, '#bfe9ff', 3);
         context.globalAlpha = 1;
       }
     } else {
-      // Unscanned: a mystery. Fog hides the surface; only a "?" shows.
-      disc(x, y, r, '#1a2440');
+      // Unscanned (V2 #1): the TRUE surface, dimmed under fog — shape, colour
+      // and size are the planet's own, not one identical "?" blob. Only a
+      // small "?" badge marks it uncharted.
       context.globalAlpha = 0.5;
-      context.fillStyle = '#8a7fd0';
+      clipped(x, y, r, () => drawPlanetSurface(p));
+      context.globalAlpha = 1;
+      context.fillStyle = 'rgba(8,12,28,0.42)';
+      context.beginPath();
+      context.arc(x, y, r, 0, Math.PI * 2);
+      context.fill();
+      context.globalAlpha = 0.28;
+      context.fillStyle = '#a89aff';
       context.beginPath();
       context.arc(x - r * 0.3, y - r * 0.2, r * 0.45, 0, Math.PI * 2);
       context.arc(x + r * 0.35, y + r * 0.25, r * 0.35, 0, Math.PI * 2);
       context.fill();
       context.globalAlpha = 1;
-      text('?', x, y + r * 0.32, Math.round(r * 0.9), '#e8e4ff', 'center', '700');
+      if (p.kind === 'giant') {
+        context.save();
+        context.translate(x, y);
+        context.rotate(-0.35);
+        context.globalAlpha = 0.45;
+        context.strokeStyle = 'rgba(240,200,120,0.75)';
+        context.lineWidth = 7;
+        context.beginPath();
+        context.ellipse(0, 0, r * 1.55, r * 0.34, 0, 0, Math.PI * 2);
+        context.stroke();
+        context.restore();
+        context.globalAlpha = 1;
+      }
+      // Small "?" badge on the disc's edge, not a giant mark in the middle.
+      const bx = x + r * 0.62;
+      const by = y - r * 0.62;
+      disc(bx, by, 13, 'rgba(8,16,38,0.9)');
+      ring(bx, by, 13, '#c9b8ff', 2);
+      text('?', bx, by + 6, 17, '#e8e4ff', 'center', '700');
     }
 
-    // Name tag under the place; a check once it is charted.
+    // Name tag under the place; a check once it is charted. Uncharted names
+    // are dimmer — the place is visible, its story is not yet known. Each
+    // label gets a dark backing (V2 #5) so it stays readable when a HUD line
+    // or a nebula crosses it.
     context.textBaseline = 'alphabetic';
-    text(`${p.scanned ? '✓ ' : ''}${p.name}`, x, y + r + 24, 17, p.scanned ? '#eef3ff' : '#c9b8ff', 'center', '600');
+    const nameText = `${p.scanned ? '✓ ' : ''}${p.name}`;
+    context.font = `600 17px ${FONT}`;
+    const nameW = context.measureText(nameText).width;
+    context.fillStyle = 'rgba(5,9,20,0.62)';
+    context.fillRect(x - nameW / 2 - 7, y + r + 7, nameW + 14, 22);
+    text(nameText, x, y + r + 24, 17, p.scanned ? '#eef3ff' : '#8fa0c8', 'center', '600');
     if (p.scanned) {
-      text(`He-3 +${p.he3}`, x, y + r + 44, 15, PALETTE.he3, 'center');
+      const heText = `He-3 +${p.he3}`;
+      context.font = `15px ${FONT}`;
+      const heW = context.measureText(heText).width;
+      context.fillStyle = 'rgba(5,9,20,0.62)';
+      context.fillRect(x - heW / 2 - 6, y + r + 29, heW + 12, 19);
+      text(heText, x, y + r + 44, 15, PALETTE.he3, 'center');
     }
     if (p.relic && !p.scanned) {
       const pulse = 0.6 + 0.4 * Math.sin(t * 3);
@@ -389,6 +532,8 @@ export function createRenderer(canvas) {
     context.save();
     context.translate(s.x, s.y);
     context.rotate(s.angle + Math.PI / 2);
+    // V2 #4: the ship draws 1.35x its collision size, so it reads at a glance.
+    context.scale(SHIP_DRAW_SCALE, SHIP_DRAW_SCALE);
     // Engine flame.
     if (s.thrusting) {
       const fl = 22 + Math.sin(state.elapsed * 31) * 7;
@@ -488,9 +633,83 @@ export function createRenderer(canvas) {
     // Refuel glow.
     if (state.refuelling) {
       context.globalAlpha = 0.5 + 0.3 * Math.sin(state.elapsed * 6);
-      text('⛽ MENGISI BAHAN BAKAR…', s.x, s.y - 34, 16, PALETTE.fuel, 'center', '700');
+      text('⛽ MENGISI BAHAN BAKAR…', s.x, s.y - 46, 16, PALETTE.fuel, 'center', '700');
       context.globalAlpha = 1;
     }
+  }
+
+  /** The ship's trail (V2 #4): the last ~1,6 s of flight as a fading line,
+   * so thrust and drift read in a still frame, not only in motion. */
+  function drawTrail(state) {
+    const n = state.trailCount;
+    if (n < 2) return;
+    const total = 48;
+    context.lineWidth = 3;
+    context.lineCap = 'round';
+    for (let i = 0; i < n - 1; i += 1) {
+      const a = state.trail[(state.trailHead - n + i + total * 2) % total];
+      const b = state.trail[(state.trailHead - n + i + 1 + total * 2) % total];
+      context.strokeStyle = `rgba(255,122,61,${(0.08 + 0.42 * (i / n)).toFixed(3)})`;
+      context.beginPath();
+      context.moveTo(a.x, a.y);
+      context.lineTo(b.x, b.y);
+      context.stroke();
+    }
+  }
+
+  /** Drift indicator (V2 #4): a dashed line along the velocity, so a still
+   * frame shows which way the ship is sliding, not just where it points. */
+  function drawDrift(state) {
+    const s = state.ship;
+    const speed = Math.sqrt(s.vx * s.vx + s.vy * s.vy);
+    if (speed < 40) return;
+    const len = Math.min(90, speed * 0.3);
+    const ex = s.x + (s.vx / speed) * len;
+    const ey = s.y + (s.vy / speed) * len;
+    context.save();
+    context.setLineDash([6, 6]);
+    context.strokeStyle = 'rgba(238,243,255,0.5)';
+    context.lineWidth = 2;
+    context.beginPath();
+    context.moveTo(s.x, s.y);
+    context.lineTo(ex, ey);
+    context.stroke();
+    context.restore();
+    const ang = Math.atan2(s.vy, s.vx);
+    context.fillStyle = 'rgba(238,243,255,0.65)';
+    context.beginPath();
+    context.moveTo(ex + Math.cos(ang) * 9, ey + Math.sin(ang) * 9);
+    context.lineTo(ex + Math.cos(ang + 2.5) * 8, ey + Math.sin(ang + 2.5) * 8);
+    context.lineTo(ex + Math.cos(ang - 2.5) * 8, ey + Math.sin(ang - 2.5) * 8);
+    context.closePath();
+    context.fill();
+  }
+
+  /** The fuel range ring (V2 #2): a dashed circle around the ship showing how
+   * far the tank reaches — go AND come back — so the fuel decision is visible
+   * before the player commits to a leg. Planets outside the ring need a stop. */
+  function drawRangeRing(state) {
+    const s = state.ship;
+    const rr = rangeRadius(state.fuel);
+    if (rr < 24) return;
+    context.save();
+    context.setLineDash([10, 8]);
+    context.strokeStyle = state.fuel < LOW_FUEL ? 'rgba(255,90,90,0.7)' : 'rgba(47,214,200,0.55)';
+    context.lineWidth = 2;
+    context.beginPath();
+    context.arc(s.x, s.y, rr, 0, Math.PI * 2);
+    context.stroke();
+    context.restore();
+    const label = '⛽ JANGKAUAN';
+    context.font = `700 15px ${FONT}`;
+    const w = context.measureText(label).width;
+    // The label sits on top of the ring — clamped to y 64, just below the
+    // TARGET line, so a huge ring never pushes it onto that line. In
+    // close-up framings the ring's top is off-frame and the label with it,
+    // which is fine: the ring itself is the message there.
+    const ly = Math.max(64, s.y - rr - 10);
+    const lx = Math.max(w / 2 + 12, Math.min(s.x, FIELD.width - w / 2 - 12));
+    text(label, lx, ly, 15, state.fuel < LOW_FUEL ? PALETTE.danger : PALETTE.fuel, 'center', '700');
   }
 
   function drawRoute(state) {
@@ -498,11 +717,13 @@ export function createRenderer(canvas) {
     let tx = null;
     let ty = null;
     let color = PALETTE.scan;
+    let scanSeconds = 0;
     if (state.beacon.revealed) {
       tx = state.beacon.x; ty = state.beacon.y; color = PALETTE.beacon;
     } else if (state.target >= 0) {
       tx = state.planets[state.target].x;
       ty = state.planets[state.target].y;
+      scanSeconds = state.planets[state.target].scanTime;
     }
     if (tx === null) return;
     context.save();
@@ -516,6 +737,24 @@ export function createRenderer(canvas) {
     context.stroke();
     context.restore();
     context.globalAlpha = 1;
+    // The leg's fuel price, on the line itself (V2 #2): no guessing. Not
+    // drawn when the ship is nearly on the target — there the pill would sit
+    // on the target itself (the beacon star, in the winning frame).
+    const d = Math.sqrt((tx - s.x) ** 2 + (ty - s.y) ** 2);
+    if (d >= 120) {
+      const cost = fuelCostFor(d, scanSeconds);
+      const label = `⛽ ~${cost}`;
+      context.font = `700 17px ${FONT}`;
+      const w = context.measureText(label).width + 18;
+      const mx = Math.max(w / 2 + 8, Math.min((s.x + tx) / 2, FIELD.width - w / 2 - 8));
+      const my = Math.max(28, Math.min((s.y + ty) / 2, FIELD.height - 16));
+      context.fillStyle = 'rgba(8,16,38,0.88)';
+      context.fillRect(mx - w / 2, my - 15, w, 26);
+      context.strokeStyle = color;
+      context.lineWidth = 1.5;
+      context.strokeRect(mx - w / 2 + 0.5, my - 15 + 0.5, w - 1, 25);
+      text(label, mx, my + 4, 17, '#ffffff', 'center', '700');
+    }
   }
 
   function drawScan(state) {
@@ -533,6 +772,19 @@ export function createRenderer(canvas) {
     context.beginPath();
     context.arc(p.x, p.y, rr, -Math.PI / 2, -Math.PI / 2 + prog * Math.PI * 2);
     context.stroke();
+    // Expanding scan waves (V2 #4): three rings at different phases, so the
+    // wave is visible in a still frame — a single ring at one radius is not.
+    for (let i = 0; i < 3; i += 1) {
+      const phase = (state.elapsed * 45 + i * 55) % 165;
+      const waveR = p.r + 14 + phase;
+      context.globalAlpha = 0.55 * (1 - phase / 165);
+      context.strokeStyle = '#bfe9ff';
+      context.lineWidth = 2;
+      context.beginPath();
+      context.arc(p.x, p.y, waveR, 0, Math.PI * 2);
+      context.stroke();
+    }
+    context.globalAlpha = 1;
     const pulse = 0.5 + 0.5 * Math.sin(state.elapsed * 8);
     context.globalAlpha = 0.4 + 0.4 * pulse;
     context.strokeStyle = '#bfe9ff';
@@ -542,70 +794,6 @@ export function createRenderer(canvas) {
     context.stroke();
     context.globalAlpha = 1;
     text(`MEMINDAI ${p.name.toUpperCase()}… ${Math.floor(prog * 100)}%`, p.x, p.y - rr - 14, 19, '#bfe9ff', 'center', '700');
-  }
-
-  /** Cut a log line to fit `maxW` pixels, with an ellipsis when it is cut. */
-  function fitLine(value, maxW) {
-    context.font = `16px ${FONT}`;
-    if (context.measureText(value).width <= maxW) return value;
-    let cut = value;
-    while (cut.length > 4 && context.measureText(`${cut}…`).width > maxW) {
-      cut = cut.slice(0, -1);
-    }
-    return `${cut}…`;
-  }
-
-  function drawHud(state) {
-    context.textBaseline = 'alphabetic';
-    // Top-left: fuel + hull bars, then the big resource numbers.
-    text('FUEL', 24, 34, 17, PALETTE.muted, 'left', '700');
-    bar(24, 42, 230, 18, state.fuel / state.fuelMax, state.fuel < LOW_FUEL ? PALETTE.danger : PALETTE.fuel);
-    text(`${Math.ceil(state.fuel)} / ${state.fuelMax}`, 262, 58, 17, PALETTE.text, 'left', '600');
-    text('HULL', 24, 88, 17, PALETTE.muted, 'left', '700');
-    bar(24, 96, 230, 18, state.hull / state.hullMax, PALETTE.hull);
-    text(`${Math.ceil(state.hull)} / ${state.hullMax}`, 262, 112, 17, PALETTE.text, 'left', '600');
-    if (state.fuel < LOW_FUEL) {
-      const flash = Math.sin(state.elapsed * 6) > 0;
-      // Centred under the target line: in the left column the text ran
-      // into Kirana's disc (the line is ~340px wide, Kirana starts at x=350).
-      if (flash) text('⚠ FUEL RENDAH — kembali ke Arunika!', FIELD.width / 2, 72, 18, PALETTE.danger, 'center', '700');
-    }
-    // Indented 10px: a fixed star sits at (18.6, 211) and read as a bullet
-    // stuck to the R of RELIK.
-    text(`He-3  ${state.he3}`, 34, 178, 32, PALETTE.he3, 'left', '800');
-    text(`RELIK  ${state.relics}/3`, 34, 214, 32, PALETTE.relic, 'left', '800');
-    const mission = state.beacon.revealed
-      ? 'MISI: Capai Ancient Beacon ✦'
-      : `MISI: Temukan 3 Relik — ${state.relics}/3`;
-    text(mission, 24, 244, 19, '#ffffff', 'left', '700');
-
-    // Top-right: the discovery log. Long lines are cut to fit the panel.
-    panel(FIELD.width - LOG_W - 20, 20, LOG_W, LOG_H);
-    text('✦ DISCOVERY LOG', FIELD.width - LOG_W - 4, 48, 18, PALETTE.text, 'left', '800');
-    const entries = state.log.slice(-5);
-    for (let i = 0; i < entries.length; i += 1) {
-      text(fitLine(entries[i].text, LOG_W - 24), FIELD.width - LOG_W - 4, 76 + i * 22, 16, '#d7e2ff', 'left');
-    }
-
-    // Bottom-left: upgrades + controls.
-    const up = state.upgrades;
-    const upLine = `[1] Tangki ${up.tank >= 2 ? '✓Lv2' : `${UPGRADES.tank.cost} He-3`}  ·  `
-      + `[2] Scanner ${up.scanner >= 2 ? '✓Lv2' : `${UPGRADES.scanner.cost} He-3`}  ·  `
-      + `[3] Hull ${up.hull >= 2 ? '✓Lv2' : `${UPGRADES.hull.cost} He-3`}`;
-    text(upLine, 24, FIELD.height - 52, 16, state.he3 >= 30 ? '#ffd166' : PALETTE.muted, 'left', '600');
-    text('WASD / Panah: terbang   ·   E / klik: pindai   ·   1/2/3: upgrade   ·   P: jeda   ·   M: suara', 24, FIELD.height - 28, 16, PALETTE.muted, 'left');
-
-    // Top-centre: the active target, clear of the controls line below.
-    let targetText = '';
-    if (state.beacon.revealed) targetText = 'TARGET: ✦ Ancient Beacon — ikuti garis emas!';
-    else if (state.target >= 0) {
-      const p = state.planets[state.target];
-      const d = Math.round(Math.sqrt((p.x - state.ship.x) ** 2 + (p.y - state.ship.y) ** 2));
-      targetText = `TARGET: ${p.name} — ${d}u${p.scanned ? ' (sudah dipindai)' : ''}`;
-    }
-    if (targetText !== '') text(targetText, FIELD.width / 2, 44, 17, '#ffffff', 'center', '700');
-
-    drawMinimap(state);
   }
 
   function drawMinimap(state) {
@@ -618,16 +806,20 @@ export function createRenderer(canvas) {
     for (const p of state.planets) {
       const px = x0 + p.x * sx;
       const py = y0 + p.y * sy;
+      // V2 #1: every place keeps its own colour on the map, charted or not —
+      // no identical "?" dots. Charted places get a white rim.
+      context.fillStyle = p.base;
+      context.globalAlpha = p.scanned ? 1 : 0.85;
+      context.beginPath();
+      context.arc(px, py, 4, 0, Math.PI * 2);
+      context.fill();
+      context.globalAlpha = 1;
       if (p.scanned) {
-        context.fillStyle = p.base;
+        context.strokeStyle = '#ffffff';
+        context.lineWidth = 1;
         context.beginPath();
-        context.arc(px, py, 4, 0, Math.PI * 2);
-        context.fill();
-      } else {
-        context.fillStyle = '#c9b8ff';
-        context.font = `700 13px ${FONT}`;
-        context.textAlign = 'center';
-        context.fillText('?', px, py + 5);
+        context.arc(px, py, 5.5, 0, Math.PI * 2);
+        context.stroke();
       }
     }
     if (state.beacon.revealed) {
@@ -650,32 +842,100 @@ export function createRenderer(canvas) {
     context.restore();
   }
 
+  function drawHud(state, screen) {
+    context.textBaseline = 'alphabetic';
+    // Top-left: fuel + hull bars, bigger than V1 (280x24, 20px labels), then
+    // the big resource numbers. Fewer elements, larger type (V2 #5).
+    text('FUEL', 24, 38, 20, PALETTE.muted, 'left', '700');
+    bar(24, 46, 280, 24, state.fuel / state.fuelMax, state.fuel < LOW_FUEL ? PALETTE.danger : PALETTE.fuel);
+    // The values get a dark backing (V2 #5): in close-up framings a bright
+    // planet can slide behind them and wash the pale text out.
+    const fuelText = `${Math.ceil(state.fuel)} / ${state.fuelMax}`;
+    const hullText = `${Math.ceil(state.hull)} / ${state.hullMax}`;
+    context.font = `600 20px ${FONT}`;
+    context.fillStyle = 'rgba(5,9,20,0.62)';
+    context.fillRect(308, 48, context.measureText(fuelText).width + 12, 24);
+    context.fillRect(308, 104, context.measureText(hullText).width + 12, 24);
+    text(fuelText, 314, 66, 20, PALETTE.text, 'left', '600');
+    text('HULL', 24, 94, 20, PALETTE.muted, 'left', '700');
+    bar(24, 102, 280, 24, state.hull / state.hullMax, PALETTE.hull);
+    text(hullText, 314, 122, 20, PALETTE.text, 'left', '600');
+    // Indented 10px: a fixed star sits at (18.6, 211) and read as a bullet
+    // stuck to the R of RELIK.
+    text(`He-3  ${state.he3}`, 34, 182, 36, PALETTE.he3, 'left', '800');
+    text(`RELIK  ${state.relics}/3`, 34, 222, 36, PALETTE.relic, 'left', '800');
+    // No separate mission line (V2 #5): the TARGET line up top already says
+    // the mission, concretely, with its fuel price — and the line used to
+    // print over planet labels in close-up framings.
+    if (state.fuel < LOW_FUEL) {
+      const flash = Math.sin(state.elapsed * 6) > 0;
+      if (flash) text('⚠ FUEL RENDAH — isi di Arunika / Senja!', 24, 254, 19, PALETTE.danger, 'left', '700');
+    }
+
+    // Top-right: the discovery log. Lines WRAP to fit (V2 #5) — never cut
+    // with "…". Whole entries only: the newest entries are kept while their
+    // wrapped lines fit the 6-line budget, so a line never dangles as a lone
+    // "-10" with its first half scrolled away.
+    panel(FIELD.width - LOG_W - 20, 20, LOG_W, LOG_H);
+    text('✦ DISCOVERY LOG', FIELD.width - LOG_W - 4, 48, 20, PALETTE.text, 'left', '800');
+    const entryLines = state.log.slice(-4).map((entry) => wrapText(entry.text, LOG_W - 24, 17));
+    const shown = [];
+    for (let i = entryLines.length - 1; i >= 0; i -= 1) {
+      if (shown.length + entryLines[i].length > 6) break;
+      shown.unshift(...entryLines[i]);
+    }
+    for (let i = 0; i < shown.length; i += 1) {
+      text(shown[i], FIELD.width - LOG_W - 4, 78 + i * 21, 17, '#d7e2ff', 'left');
+    }
+
+    // Bottom-left: upgrades + controls — only while playing (V2 #3): on the
+    // end screens the bottom-placed panel sits here, and the lines printed
+    // straight through it.
+    if (screen === SCREEN_PLAY || screen === SCREEN_PAUSED) {
+      const up = state.upgrades;
+      const upLine = `[1] Tangki ${up.tank >= 2 ? '✓Lv2' : `${UPGRADES.tank.cost} He-3`}  ·  `
+        + `[2] Scanner ${up.scanner >= 2 ? '✓Lv2' : `${UPGRADES.scanner.cost} He-3`}  ·  `
+        + `[3] Hull ${up.hull >= 2 ? '✓Lv2' : `${UPGRADES.hull.cost} He-3`}`;
+      text(upLine, 24, FIELD.height - 52, 17, state.he3 >= 30 ? '#ffd166' : PALETTE.muted, 'left', '600');
+      text('WASD/Panah terbang  ·  E pindai  ·  1/2/3 upgrade  ·  P jeda  ·  M suara', 24, FIELD.height - 28, 16, PALETTE.muted, 'left');
+    }
+
+    // Top-centre: the active target, with its fuel price (V2 #2).
+    let targetText = '';
+    if (state.beacon.revealed) {
+      const d = Math.round(Math.sqrt((state.beacon.x - state.ship.x) ** 2 + (state.beacon.y - state.ship.y) ** 2));
+      targetText = `TARGET: ✦ Ancient Beacon — ${d}u · ⛽ ~${fuelCostFor(d, 0)}`;
+    } else if (state.target >= 0) {
+      const p = state.planets[state.target];
+      const d = Math.round(Math.sqrt((p.x - state.ship.x) ** 2 + (p.y - state.ship.y) ** 2));
+      targetText = `TARGET: ${p.name} — ${d}u · ⛽ ~${fuelCostFor(d, p.scanTime)}${p.scanned ? ' (sudah dipindai)' : ''}`;
+    }
+    if (targetText !== '') text(targetText, FIELD.width / 2, 44, 19, '#ffffff', 'center', '700');
+
+    drawMinimap(state);
+  }
+
+  /** The ONE banner (V2 #3): a strip on the right edge, never the centre.
+   * Its slot (x 912-1264, y 286-378) clears every planet in the map view —
+   * Baskara's disc ends at y 272, Sagara's starts at y 384 — and the sub
+   * wraps to two lines instead of running off the panel. The old centred
+   * banner and the centred result card are gone: they covered planets. */
   function drawBanner(state) {
     if (state.banner === null || state.elapsed > state.banner.until) return;
     const b = state.banner;
-    const w = 640;
-    const x = (FIELD.width - w) / 2;
-    const y = 268;
-    context.fillStyle = 'rgba(8,16,38,0.88)';
-    context.fillRect(x, y, w, 86);
+    const w = 352;
+    const x = FIELD.width - w - 16;
+    const y = 286;
+    const h = 92;
+    context.fillStyle = 'rgba(8,16,38,0.92)';
+    context.fillRect(x, y, w, h);
     context.strokeStyle = PALETTE.beacon;
-    context.lineWidth = 3;
-    context.strokeRect(x + 1.5, y + 1.5, w - 3, 83);
-    text(b.title, FIELD.width / 2, y + 36, 28, PALETTE.beacon, 'center', '800');
-    text(b.sub, FIELD.width / 2, y + 66, 17, '#ffffff', 'center');
-  }
-
-  function drawResult(state) {
-    if (state.result === null || state.elapsed > state.result.until) return;
-    const r = state.result;
-    const w = 560;
-    const h = 64 + r.lines.length * 26;
-    const x = (FIELD.width - w) / 2;
-    const y = 372;
-    panel(x, y, w, h);
-    text(r.title, FIELD.width / 2, y + 34, 21, PALETTE.scan, 'center', '800');
-    for (let i = 0; i < r.lines.length; i += 1) {
-      text(r.lines[i], FIELD.width / 2, y + 64 + i * 26, 17, '#ffffff', 'center');
+    context.lineWidth = 2;
+    context.strokeRect(x + 1, y + 1, w - 2, h - 2);
+    text(b.title, x + w / 2, y + 32, 23, PALETTE.beacon, 'center', '800');
+    const subLines = wrapText(b.sub, w - 24, 15).slice(0, 2);
+    for (let i = 0; i < subLines.length; i += 1) {
+      text(subLines[i], x + w / 2, y + 58 + i * 19, 15, '#ffffff', 'center');
     }
   }
 
@@ -691,7 +951,9 @@ export function createRenderer(canvas) {
     context.fillStyle = g;
     context.fillRect(0, 0, FIELD.width, FIELD.height);
     if (state.anomalyWarning) {
-      text('⚠ RADIASI ANOMALI — lambung terkikis!', FIELD.width / 2, 300, 19, PALETTE.danger, 'center', '700');
+      // Top-centre, under the target line (V2): the old centred y=300 text
+      // sat on top of whatever the camera framed.
+      text('⚠ RADIASI ANOMALI — lambung terkikis!', FIELD.width / 2, 72, 19, PALETTE.danger, 'center', '700');
     }
   }
 
@@ -699,8 +961,8 @@ export function createRenderer(canvas) {
     const w = 680;
     const h = 190 + lines.length * 36;
     const x = (FIELD.width - w) / 2;
-    // dy shifts the panel down (win screen: +48) so it no longer covers
-    // the planet label behind its top edge.
+    // dy shifts the panel down (win/lose screens: +211 puts the panel at the
+    // bottom so the beacon and the ship stay visible above it).
     const y = (FIELD.height - h) / 2 + (dy || 0);
     panel(x, y, w, h);
     text(title, FIELD.width / 2, y + 74, 46, accent || PALETTE.text, 'center', '800');
@@ -711,23 +973,28 @@ export function createRenderer(canvas) {
     text(prompt, FIELD.width / 2, y + h - 34, 22, PALETTE.he3, 'center', '700');
   }
 
-  /** Paint one frame: the field, then the HUD or a panel for the screen the game is on. */
+  /** Paint one frame: the field through the camera, then the HUD (screen
+   * space) or a panel for the screen the game is on. */
   function draw(state, screen, best) {
     context.setTransform(1, 0, 0, 1, 0, 0);
     context.fillStyle = PALETTE.backdrop;
     context.fillRect(0, 0, canvas.width, canvas.height);
-    context.setTransform(view.scale, 0, 0, view.scale, view.x, view.y);
+    applyWorldTransform();
     drawSky(state);
     if (screen !== SCREEN_TITLE) {
+      drawRangeRing(state);
       drawRoute(state);
     }
     for (const p of state.planets) drawPlanet(p, state.elapsed);
     drawBeacon(state);
     drawAsteroids(state);
+    drawTrail(state);
+    drawDrift(state);
     drawParticles(state);
     drawShip(state);
     drawScan(state);
     drawDanger(state);
+    applyScreenTransform();
     if (screen === SCREEN_TITLE) {
       const lines = [
         'Kapal survei Lintasara menjelajahi gugus bintang yang terlupakan.',
@@ -740,21 +1007,21 @@ export function createRenderer(canvas) {
       text('Beyond the Forgotten Stars', FIELD.width / 2, 128, 24, PALETTE.relic, 'center', '600');
       return;
     }
-    drawHud(state);
+    drawHud(state, screen);
     if (screen !== SCREEN_WIN && screen !== SCREEN_LOSE) {
       // The end panels already say everything; the banner would bleed through them.
       drawBanner(state);
-      drawResult(state);
     }
     if (screen === SCREEN_PAUSED) {
       drawPanelScreen('JEDA', ['Kapal menunggu di kehampaan.'], 'Tekan P untuk lanjut', PALETTE.text);
     } else if (screen === SCREEN_WIN) {
+      // Two lines, panel at the bottom (dy 211): the beacon star and the ship
+      // stay visible above it instead of hiding behind a centred panel (V2 #3).
       const lines = [
-        `Tempat dipindai: ${state.scannedCount} / 8      Helium-3: ${state.he3}`,
-        `Relik: 3 / 3      Waktu: ${Math.floor(state.elapsed)} detik`,
-        'Gugus ini akhirnya punya nama lagi — Lintasara.',
+        `Tempat dipindai: ${state.scannedCount} / 8      Helium-3: ${state.he3}      Relik: 3 / 3`,
+        `Waktu: ${Math.floor(state.elapsed)} detik — gugus ini punya nama lagi.`,
       ];
-      drawPanelScreen('✦ BEACON DITEMUKAN ✦', lines, 'Tekan Spasi untuk ekspedisi baru', PALETTE.beacon, 48);
+      drawPanelScreen('✦ BEACON DITEMUKAN ✦', lines, 'Tekan Spasi untuk ekspedisi baru', PALETTE.beacon, 211);
     } else if (screen === SCREEN_LOSE) {
       const reason = state.over === 'lose-fuel'
         ? 'Bahan bakar habis — kapal hanyut di kehampaan.'
@@ -764,11 +1031,26 @@ export function createRenderer(canvas) {
         `Tempat dipindai: ${state.scannedCount} / 8      Helium-3: ${state.he3}`,
         `Relik: ${state.relics} / 3`,
       ];
-      drawPanelScreen('KAPAL HILANG', lines, 'Tekan Spasi untuk mencoba lagi', PALETTE.danger);
+      drawPanelScreen('KAPAL HILANG', lines, 'Tekan Spasi untuk mencoba lagi', PALETTE.danger, 211);
     }
+  }
+
+  /** Turn a canvas click (CSS pixels) into a playfield point, through the
+   * fit-to-window scale and the camera (V2 #4). */
+  function screenToWorld(cssX, cssY, cssW, cssH) {
+    const scale = Math.min(cssW / FIELD.width, cssH / FIELD.height);
+    const ox = (cssW - FIELD.width * scale) / 2;
+    const oy = (cssH - FIELD.height * scale) / 2;
+    const fx = (cssX - ox) / scale;
+    const fy = (cssY - oy) / scale;
+    return {
+      x: camera.cx + (fx - FIELD.width / 2) / camera.zoom,
+      y: camera.cy + (fy - FIELD.height / 2) / camera.zoom,
+    };
   }
 
   resize();
   window.addEventListener('resize', resize);
-  return { draw };
+  return { draw, setCamera, followCamera, screenToWorld };
 }
+

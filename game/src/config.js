@@ -17,10 +17,17 @@ export const SHIP = {
   fuelMaxTank2: 150,
   hullMax: 100,
   hullMaxHull2: 140,
-  thrustDrain: 5.6, // 20% di bawah 7.0 (4 Des 2026): rute 3 relik + beacon
-  // terlalu ketat untuk pemain manusia; autopilot deep-shot tetap dibuat
-  // kehabisan bahan bakar lewat rute yang lebih panjang, bukan lewat drain.
-  scanDrain: 2.5,
+  thrustDrain: 9.0, // V2 (5 Des 2026): naik dari 5,6 — di V1 rute menang 3 relik
+  // + beacon cuma makan 65 fuel dari 100 (menang seed 7: 25,0 dtk, fuel 93),
+  // bahkan TANPA isi ulang autopilot menang dengan sisa 22-37 fuel. Dengan
+  // 9,0 + scanDrain 4,5 rute yang sama butuh ~108 fuel: tanpa isi ulang
+  // autopilot kehabisan bahan bakar di 4/4 seed yang diukur (kalah di
+  // 16,8-19,6 dtk), dengan 1x isi ulang di Pelabuhan Senja menang 4/4
+  // (24,5-34,1 dtk, fuel 55 saat menang). Fuel jadi keputusan, bukan angka
+  // hiasan. Batas atas: 9,5 sudah membunuh staging deep-shot seed 7 (kapal
+  // kehabisan fuel di tengah pindaian Baskara) — jangan naikkan lagi tanpa
+  // ukur ulang deep + no-refuel + beacon sekaligus.
+  scanDrain: 4.5, // V2: naik dari 2,5 — pindaian 3 relik (8,8 dtk) makan ~40 fuel.
   invulnerable: 1.2,
 };
 
@@ -43,6 +50,17 @@ export const UPGRADES = {
 };
 
 export const LOW_FUEL = 30;
+
+/**
+ * Fuel-cost model (V2, diukur dari autopilot seed 7/13/29/51 pada drain 9,0):
+ * kaki terboros dalam penerbangan bersih (Kirana→Baskara, 691u) makan ~23
+ * fuel → ~30u per fuel; FUEL_U_PER_FUEL 27 dipakai supaya label biaya tidak
+ * pernah janji lebih murah dari kenyataan (tabrakan asteroid bisa bikin satu
+ * kaki lebih boros lagi). RANGE_PER_FUEL setengahnya: pergi + cadangan
+ * pulang ke titik isi ulang. Kalau thrustDrain berubah, ukur ulang angka ini.
+ */
+export const FUEL_U_PER_FUEL = 27;
+export const RANGE_PER_FUEL = 13;
 
 /** The eight places worth reaching. relic: true on the three relic sites. */
 export const PLANETS = [

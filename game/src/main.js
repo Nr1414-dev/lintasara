@@ -7,7 +7,7 @@
 // ?seed=N fixes the starfield and the asteroids. ?shot=launch|scan|deep|beacon
 // (with &seed=N) stages that scene instead of running the loop, paints it twice
 // and sets window.__shotReady for a screenshot.
-import { BEST_KEY, FIELD, STEP } from './config.js';
+import { BEST_KEY, STEP } from './config.js';
 import { createRandom } from './random.js';
 import { createWorld, EVENT_HIT, EVENT_OVER, EVENT_RELIC, EVENT_SCAN, EVENT_UPGRADE } from './world.js';
 import { ACTION_CONFIRM, ACTION_MUTE, ACTION_PAUSE, ACTION_SCAN, createInput } from './input.js';
@@ -46,6 +46,9 @@ function saveBest(value) {
 
 function runShot(name) {
   const scene = stageShot(name, world);
+  // Snap the camera to the shot's framing before the first paint, so the
+  // frame is exactly the staged one (V2 #4/#6).
+  renderer.setCamera(scene.camera.cx, scene.camera.cy, scene.camera.zoom);
   let painted = 0;
   function paint() {
     renderer.draw(world.state, scene.screen, scene.best);
@@ -96,12 +99,8 @@ function runGame() {
 
   /** Turn a canvas click (CSS pixels) into a playfield point, then a planet. */
   function planetAtClick(click) {
-    const scale = Math.min(click.w / FIELD.width, click.h / FIELD.height);
-    const ox = (click.w - FIELD.width * scale) / 2;
-    const oy = (click.h - FIELD.height * scale) / 2;
-    const x = (click.x - ox) / scale;
-    const y = (click.y - oy) / scale;
-    return world.nearestPlanet(x, y, 70);
+    const p = renderer.screenToWorld(click.x, click.y, click.w, click.h);
+    return world.nearestPlanet(p.x, p.y, 70);
   }
 
   function handleActions() {
@@ -199,7 +198,8 @@ function runGame() {
 
   function frame(now) {
     requestAnimationFrame(frame);
-    accumulator += Math.min((now - last) / 1000, MAX_FRAME);
+    const dt = Math.min((now - last) / 1000, MAX_FRAME);
+    accumulator += dt;
     last = now;
     handleActions();
     if (screen === SCREEN_TITLE || screen === SCREEN_PLAY) {
@@ -209,6 +209,11 @@ function runGame() {
       }
     } else {
       accumulator = 0;
+    }
+    // The camera follows the ship while playing (title: map view); on pause
+    // and the end screens it holds where it was.
+    if (screen === SCREEN_TITLE || screen === SCREEN_PLAY) {
+      renderer.followCamera(world.state, screen, dt);
     }
     renderer.draw(world.state, screen, best);
   }
