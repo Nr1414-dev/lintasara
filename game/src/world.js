@@ -18,6 +18,13 @@ export const EVENT_OVER = 8;
 export const EVENT_UPGRADE = 16;
 export const EVENT_REFUEL = 32;
 
+/** Placeholder for the fuel-cell icon in log/banner strings (V2.1 #2): the
+ * renderer draws its own vector fuel cell wherever this token appears, so no
+ * fuel-pump emoji (or any other emoji) ever reaches the screen. The token is plain
+ * text — the log and the banner wrap it like a word, and the rich-text
+ * renderer counts the icon's width when it wraps. */
+export const FUEL_TOKEN = '{FUEL}';
+
 const LOG_MAX = 6;
 const PARTICLES_MAX = 140;
 const TRAIL_MAX = 48;
@@ -197,6 +204,10 @@ export function createWorld(random) {
     state.anomalyWarning = false;
     log('Kapal survei Lintasara lepas dari Arunika.');
     log('Misi: temukan 3 Relik kuno di gugus ini.');
+    // Satu baris lore (V2.1 #6): menggemakan kalimat panel menang ("gugus ini
+    // punya nama lagi") — gugus ini dulu bernama, kini sunyi. Satu baris,
+    // 37 karakter, muat satu baris wrap pada 17px di lebar log 336px.
+    log('Dulu gugus ini punya nama — kini sunyi.');
   }
 
   function scanTimeOf(planet) {
@@ -244,32 +255,32 @@ export function createWorld(random) {
         state.target = -1;
         const next = nextDestination();
         log('✦ BEACON KUNO terungkap — menuju koordinat emas!');
-        if (next !== null) log(`→ Beacon: ${next.dist}u · ⛽ ~${next.cost}`);
+        if (next !== null) log(`→ Beacon: ${next.dist}u · ${FUEL_TOKEN} ~${next.cost}`);
         state.banner = {
           title: '✦ BEACON KUNO TERUNGKAP',
           sub: next !== null
-            ? `Tiga relic menyatu — Beacon ${next.dist}u · ⛽ ~${next.cost}`
+            ? `Tiga relic menyatu — Beacon ${next.dist}u · ${FUEL_TOKEN} ~${next.cost}`
             : 'Tiga relic menyatu — terbang ke penanda emas!',
           until: state.elapsed + 9,
         };
       } else {
         const next = nextDestination();
-        if (next !== null) log(`→ Rute baru: ${next.name} — ${next.dist}u · ⛽ ~${next.cost}`);
+        if (next !== null) log(`→ Rute baru: ${next.name} — ${next.dist}u · ${FUEL_TOKEN} ~${next.cost}`);
         state.banner = {
           title: '◈ RELIK DITEMUKAN',
           sub: next !== null
-            ? `${RELIC_TEXT[planet.id]} — Rute baru: ${next.name} ${next.dist}u · ⛽ ~${next.cost}`
+            ? `${RELIC_TEXT[planet.id]} — Rute baru: ${next.name} ${next.dist}u · ${FUEL_TOKEN} ~${next.cost}`
             : `${RELIC_TEXT[planet.id]} — Beacon terungkap ${state.relics}/3`,
           until: state.elapsed + 9,
         };
       }
     } else {
       const next = nextDestination();
-      if (next !== null) log(`→ Rute baru: ${next.name} — ${next.dist}u · ⛽ ~${next.cost}`);
+      if (next !== null) log(`→ Rute baru: ${next.name} — ${next.dist}u · ${FUEL_TOKEN} ~${next.cost}`);
       state.banner = {
         title: `✦ ${planet.name.toUpperCase()} DIPINDAI`,
         sub: next !== null
-          ? `Helium-3 +${planet.he3} — Rute baru: ${next.name} ${next.dist}u · ⛽ ~${next.cost}`
+          ? `Helium-3 +${planet.he3} — Rute baru: ${next.name} ${next.dist}u · ${FUEL_TOKEN} ~${next.cost}`
           : `Helium-3 +${planet.he3} — ${planet.found}`,
         until: state.elapsed + 6,
       };
@@ -406,7 +417,13 @@ export function createWorld(random) {
       let want = -1;
       if (ctl.scanTarget !== undefined && ctl.scanTarget !== null && ctl.scanTarget >= 0) want = ctl.scanTarget;
       else if (ctl.scan) want = nearestPlanet(ship.x, ship.y, SCAN_RANGE);
-      if (want >= 0) {
+      // nearestPlanet returns null when nothing is in range — and null >= 0
+      // is TRUE in JS, so without this guard planets[null] is undefined
+      // and p.x throws (V2 crash, found by the V2.1 playtest: press E with
+      // no planet in range → one uncaught TypeError, frame skipped; the
+      // game survived only because frame() re-schedules rAF first). No
+      // scan starts when nothing is in range — that was always the intent.
+      if (want !== null && want >= 0) {
         const p = planets[want];
         const d = dist(ship.x, ship.y, p.x, p.y);
         if (!p.scanned && d < p.r + SCAN_RANGE) startScan(p);

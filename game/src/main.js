@@ -52,6 +52,10 @@ function runShot(name) {
   let painted = 0;
   function paint() {
     renderer.draw(world.state, scene.screen, scene.best);
+    // The last frame's element rects (V2.1 #5), for the automated position
+    // test: window.__lintasaraRects holds every drawn element's screen-space
+    // rect (field 1280x720) — discs, rings, labels, ship, beacon, panels.
+    window.__lintasaraRects = renderer.getRects();
     painted += 1;
     if (painted < 2) requestAnimationFrame(paint);
     else window.__shotReady = true;

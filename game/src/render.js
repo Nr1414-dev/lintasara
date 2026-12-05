@@ -6,7 +6,7 @@
 // log, minimap and the end panels — all canvas 2D, no images, no network.
 import { BEACON, FIELD, FONT, LOW_FUEL, PALETTE, UPGRADES } from './config.js';
 import { createRandom } from './random.js';
-import { fuelCostFor, rangeRadius } from './world.js';
+import { FUEL_TOKEN, fuelCostFor, rangeRadius } from './world.js';
 
 export const SCREEN_TITLE = 'title';
 export const SCREEN_PLAY = 'play';
@@ -132,6 +132,114 @@ export function createRenderer(canvas) {
    * to skip places whose centre is off-frame (V2 #5): a place half out of the
    * frame reads as a defect, a place fully out is simply not there. */
   let viewWorld = { left: 0, top: 0, right: FIELD.width, bottom: FIELD.height };
+
+  // ---- Element rects (V2.1 #5): every drawn element records its
+  // screen-space rect (field 1280x720) so an automated test can assert that
+  // world elements sit fully inside the frame, no screen-space panel covers
+  // one, and no two screen-space texts overlap. Debug instrumentation only:
+  // recording never changes what is drawn. getRects() exposes the last
+  // frame's list; main.js publishes it as window.__lintasaraRects in ?shot=.
+  let rects = [];
+  function w2s(x, y) {
+    return {
+      x: (x - camera.cx) * camera.zoom + FIELD.width / 2,
+      y: (y - camera.cy) * camera.zoom + FIELD.height / 2,
+    };
+  }
+  function record(kind, label, x0, y0, x1, y1) {
+    rects.push({ kind, label, x0: Math.round(x0 * 10) / 10, y0: Math.round(y0 * 10) / 10, x1: Math.round(x1 * 10) / 10, y1: Math.round(y1 * 10) / 10 });
+  }
+  function recordWorld(kind, label, wx0, wy0, wx1, wy1) {
+    const a = w2s(wx0, wy0);
+    const b = w2s(wx1, wy1);
+    record(kind, label, a.x, a.y, b.x, b.y);
+  }
+  function measureWidth(value, size, weight) {
+    context.font = `${weight ? `${weight} ` : ''}${size}px ${FONT}`;
+    return context.measureText(value).width;
+  }
+
+  // ---- Fuel-cell icon + rich text (V2.1 #2): the fuel-pump emoji is gone
+  // everywhere; a vector fuel cell (body + charge + terminal) is drawn
+  // wherever FUEL_TOKEN appears in a string. The icon's advance equals the
+  // font size, so wrapping and centring measure it like a character.
+  function drawFuelCell(x, y, size, color) {
+    const s = size;
+    const midY = y - s * 0.35; // vertical centre of the text's cap height
+    const bx = x + s * 0.08;
+    const bw = s * 0.66;
+    const bh = s * 0.58;
+    const by = midY - bh / 2;
+    context.strokeStyle = color;
+    context.lineWidth = Math.max(1.5, s * 0.09);
+    context.strokeRect(bx + 0.5, by + 0.5, bw, bh);
+    // Charge: ~70% full, always teal — the cell reads as fuel at any size.
+    context.fillStyle = PALETTE.fuel;
+    context.fillRect(bx + 2, by + 2, (bw - 4) * 0.7, bh - 4);
+    // Terminal nub on the right.
+    const tw = s * 0.12;
+    const th = s * 0.26;
+    context.fillStyle = color;
+    context.fillRect(bx + bw + s * 0.02, midY - th / 2, tw, th);
+  }
+  function richSegments(value) {
+    const out = [];
+    for (const part of String(value).split(FUEL_TOKEN)) {
+      if (out.length > 0) out.push({ icon: true });
+      if (part !== '') out.push({ text: part });
+    }
+    return out;
+  }
+  function richWidth(value, size, weight) {
+    let w = 0;
+    for (const seg of richSegments(value)) {
+      w += seg.icon ? size : measureWidth(seg.text, size, weight);
+    }
+    return w;
+  }
+  function drawRichSegments(segments, x, y, size, color, align, weight) {
+    let w = 0;
+    for (const seg of segments) {
+      w += seg.icon ? size : measureWidth(seg.text, size, weight);
+    }
+    let cx = align === 'center' ? x - w / 2 : align === 'right' ? x - w : x;
+    context.font = `${weight ? `${weight} ` : ''}${size}px ${FONT}`;
+    context.fillStyle = color;
+    context.textAlign = 'left';
+    context.textBaseline = 'alphabetic';
+    for (const seg of segments) {
+      if (seg.icon) {
+        drawFuelCell(cx, y, size, color);
+        cx += size;
+      } else {
+        context.fillText(seg.text, cx, y);
+        cx += measureWidth(seg.text, size, weight);
+      }
+    }
+    return w;
+  }
+  function drawRich(value, x, y, size, color, align, weight) {
+    return drawRichSegments(richSegments(value), x, y, size, color, align, weight);
+  }
+  /** wrapText's twin for strings carrying FUEL_TOKEN: the icon counts as one
+   * word of width `size`, so a wrapped line never misjudges its length.
+   * Returns lines as segment arrays, ready for drawRichSegments. */
+  function wrapRich(value, maxW, size, weight) {
+    const words = String(value).split(' ');
+    const lines = [];
+    let line = '';
+    for (const word of words) {
+      const test = line === '' ? word : `${line} ${word}`;
+      if (richWidth(test, size, weight) <= maxW || line === '') line = test;
+      else {
+        lines.push(line);
+        line = word;
+      }
+    }
+    if (line !== '') lines.push(line);
+    return lines.map((l) => richSegments(l));
+  }
+
   function wrapText(value, maxW, size, weight) {
     context.font = `${weight ? `${weight} ` : ''}${size}px ${FONT}`;
     const words = String(value).split(' ');
@@ -290,12 +398,46 @@ export function createRenderer(canvas) {
     context.fillRect(x - r, y - r, r * 2, r * 2);
   }
 
+  /** A place's full drawn bounds in world coordinates — disc, ring, name
+   * label, He-3 tag, station fuel line. The label-aware culling (V2.1 #5b)
+   * and the route-pill gating both use it, so the two can never disagree
+   * about whether a place is on screen. */
+  function planetBounds(p) {
+    const nameText = `${p.scanned ? '✓ ' : ''}${p.name}`;
+    const nameW = measureWidth(nameText, 17, '600');
+    let hx = Math.max(p.r, nameW / 2 + 7);
+    let top = p.y - p.r;
+    if (p.kind === 'giant') hx = Math.max(hx, p.r * 1.65); // tilted ring ellipse
+    if (p.kind === 'station') { hx = Math.max(hx, 58); top = p.y - 36; }
+    let bottom = p.y + p.r + 29;
+    if (p.scanned) bottom = p.y + p.r + 48; // He-3 tag under the name
+    if (p.kind === 'station' && p.scanned) {
+      // The fuel line under the station (drawn at y+76, see drawStation).
+      hx = Math.max(hx, richWidth(`${FUEL_TOKEN} isi bahan bakar di sini`, 15) / 2);
+      bottom = Math.max(bottom, p.y + 80);
+    }
+    return { left: p.x - hx, right: p.x + hx, top, bottom, nameW };
+  }
+  function planetVisible(p) {
+    const b = planetBounds(p);
+    return b.left >= viewWorld.left && b.right <= viewWorld.right
+      && b.top >= viewWorld.top && b.bottom <= viewWorld.bottom;
+  }
+
   function drawPlanet(p, t) {
     const { x, y, r } = p;
-    // Off-frame by centre (V2 #5): a place whose centre is outside the view
-    // is not drawn at all — no half-disc at the edge, no orphan label, no
-    // stray ring arc from a planet the frame does not contain.
-    if (x < viewWorld.left || x > viewWorld.right || y < viewWorld.top || y > viewWorld.bottom) return;
+    // Label-aware culling (V2.1 #5b): a place is drawn only when EVERYTHING
+    // of it fits the view — disc, ring, name label, He-3 tag, station fuel
+    // line. A place half in the frame reads as a defect (V2 cut Niskala's
+    // label and Sagara's disc at the edge); a place fully out is simply not
+    // there. V2 only checked the centre, so labels and rings still got cut.
+    const b = planetBounds(p);
+    const nameText = `${p.scanned ? '✓ ' : ''}${p.name}`;
+    const nameW = b.nameW;
+    if (!planetVisible(p)) return;
+    recordWorld('planet-disc', p.name, x - r, y - r, x + r, y + r);
+    if (p.kind === 'giant') recordWorld('planet-ring', `${p.name} ring`, x - r * 1.65, y - r * 0.75, x + r * 1.65, y + r * 0.75);
+    recordWorld('planet-label', p.name, x - nameW / 2 - 7, y + r + 7, x + nameW / 2 + 7, y + r + 29);
     // Atmosphere glow.
     const glow = context.createRadialGradient(x, y, r * 0.7, x, y, r * 1.5);
     glow.addColorStop(0, p.accent);
@@ -335,9 +477,12 @@ export function createRenderer(canvas) {
         context.globalAlpha = 1;
       }
     } else {
-      // Unscanned (V2 #1): the TRUE surface, dimmed under fog — shape, colour
-      // and size are the planet's own, not one identical "?" blob. Only a
-      // small "?" badge marks it uncharted.
+      // Unscanned (V2 #1, fixed V2.1 #1): the TRUE surface, dimmed under a
+      // thin dark veil — shape, colour and size are the planet's own, not one
+      // identical "?" blob. V2 added two soft purple fog blobs on top of the
+      // dimmed surface, and the two blobs read as two separate objects
+      // (Sagara and Arunika looked like double planets in the V2 shots).
+      // The blobs are gone: ONE whole shape + veil + a small "?" badge.
       context.globalAlpha = 0.5;
       clipped(x, y, r, () => drawPlanetSurface(p));
       context.globalAlpha = 1;
@@ -345,13 +490,6 @@ export function createRenderer(canvas) {
       context.beginPath();
       context.arc(x, y, r, 0, Math.PI * 2);
       context.fill();
-      context.globalAlpha = 0.28;
-      context.fillStyle = '#a89aff';
-      context.beginPath();
-      context.arc(x - r * 0.3, y - r * 0.2, r * 0.45, 0, Math.PI * 2);
-      context.arc(x + r * 0.35, y + r * 0.25, r * 0.35, 0, Math.PI * 2);
-      context.fill();
-      context.globalAlpha = 1;
       if (p.kind === 'giant') {
         context.save();
         context.translate(x, y);
@@ -368,6 +506,7 @@ export function createRenderer(canvas) {
       // Small "?" badge on the disc's edge, not a giant mark in the middle.
       const bx = x + r * 0.62;
       const by = y - r * 0.62;
+      recordWorld('planet-badge', `${p.name} ?`, bx - 13, by - 13, bx + 13, by + 13);
       disc(bx, by, 13, 'rgba(8,16,38,0.9)');
       ring(bx, by, 13, '#c9b8ff', 2);
       text('?', bx, by + 6, 17, '#e8e4ff', 'center', '700');
@@ -376,11 +515,10 @@ export function createRenderer(canvas) {
     // Name tag under the place; a check once it is charted. Uncharted names
     // are dimmer — the place is visible, its story is not yet known. Each
     // label gets a dark backing (V2 #5) so it stays readable when a HUD line
-    // or a nebula crosses it.
+    // or a nebula crosses it. (nameText/nameW were measured above, for the
+    // label-aware culling, and are reused here.)
     context.textBaseline = 'alphabetic';
-    const nameText = `${p.scanned ? '✓ ' : ''}${p.name}`;
     context.font = `600 17px ${FONT}`;
-    const nameW = context.measureText(nameText).width;
     context.fillStyle = 'rgba(5,9,20,0.62)';
     context.fillRect(x - nameW / 2 - 7, y + r + 7, nameW + 14, 22);
     text(nameText, x, y + r + 24, 17, p.scanned ? '#eef3ff' : '#8fa0c8', 'center', '600');
@@ -388,6 +526,7 @@ export function createRenderer(canvas) {
       const heText = `He-3 +${p.he3}`;
       context.font = `15px ${FONT}`;
       const heW = context.measureText(heText).width;
+      recordWorld('planet-tag', `${p.name} He-3`, x - heW / 2 - 6, y + r + 29, x + heW / 2 + 6, y + r + 48);
       context.fillStyle = 'rgba(5,9,20,0.62)';
       context.fillRect(x - heW / 2 - 6, y + r + 29, heW + 12, 19);
       text(heText, x, y + r + 44, 15, PALETTE.he3, 'center');
@@ -395,6 +534,7 @@ export function createRenderer(canvas) {
     if (p.relic && !p.scanned) {
       const pulse = 0.6 + 0.4 * Math.sin(t * 3);
       context.globalAlpha = pulse;
+      recordWorld('planet-relic', `${p.name} relic`, x + r * 0.75 - 11, y - r * 0.55 - 11, x + r * 0.75 + 11, y - r * 0.55 + 11);
       text('◈', x + r * 0.75, y - r * 0.55, 22, PALETTE.relic, 'center');
       context.globalAlpha = 1;
     }
@@ -402,6 +542,7 @@ export function createRenderer(canvas) {
 
   function drawStation(p, t) {
     const { x, y } = p;
+    recordWorld('station-body', p.name, x - 58, y - 36, x + 58, y + 16);
     context.save();
     context.translate(x, y);
     context.rotate(Math.sin(t * 0.4) * 0.05);
@@ -422,12 +563,21 @@ export function createRenderer(canvas) {
     disc(0, -32, blink ? 4 : 2.5, blink ? '#ff5a5a' : '#7a2a2a');
     context.restore();
     if (p.scanned) {
-      text('⛽ isi bahan bakar di sini', x, y + 52, 15, PALETTE.fuel, 'center');
+      // V2.1 #2: the fuel-cell icon replaces the emoji. Drawn at y+76, BELOW
+      // the name label (which ends at y+r+29 = y+59) — V2 drew it at y+52,
+      // straight on top of the name label.
+      const fuelLine = `${FUEL_TOKEN} isi bahan bakar di sini`;
+      const fw = richWidth(fuelLine, 15);
+      recordWorld('station-fuel', p.name, x - fw / 2, y + 76 - 15, x + fw / 2, y + 76 + 4);
+      drawRich(fuelLine, x, y + 76, 15, PALETTE.fuel, 'center');
     }
   }
 
   function drawAnomaly(p, t) {
     const { x, y, r } = p;
+    // One spiral, one shape (V2.1 #1 check): the anomaly is a single
+    // three-arm spiral with a white core — no second blob anywhere.
+    recordWorld('anomaly-spiral', p.name, x - r, y - r, x + r, y + r);
     const g = context.createRadialGradient(x, y, 0, x, y, r * 1.6);
     g.addColorStop(0, 'rgba(200,120,255,0.8)');
     g.addColorStop(0.5, 'rgba(120,60,200,0.35)');
@@ -450,22 +600,30 @@ export function createRenderer(canvas) {
     disc(x, y, 7 + Math.sin(t * 2.5) * 2, '#ffffff');
   }
 
+  /** The beacon's DRAWN size (V2.1 #4): the star, rings and glow are drawn
+   * 1.4x the rules radius, so the beacon dominates its frame — the win
+   * radius in world.js and BEACON.r in config.js are untouched, only the
+   * picture is bigger. */
+  const BEACON_DRAW_SCALE = 1.4;
+
   function drawBeacon(state) {
     if (!state.beacon.revealed) return;
     const { x, y, r } = state.beacon;
+    const vr = r * BEACON_DRAW_SCALE; // visual radius, not the rules radius
     const t = state.elapsed;
     const pulse = 0.7 + 0.3 * Math.sin(t * 3);
-    const g = context.createRadialGradient(x, y, 0, x, y, r * 3.4);
+    const g = context.createRadialGradient(x, y, 0, x, y, vr * 3.4);
     g.addColorStop(0, `rgba(255,209,102,${0.55 * pulse})`);
     g.addColorStop(1, 'rgba(5,9,20,0)');
     context.fillStyle = g;
-    context.fillRect(x - r * 3.4, y - r * 3.4, r * 6.8, r * 6.8);
-    ring(x, y, r + 10 + ((t * 26) % 26), 'rgba(255,209,102,0.7)', 2);
-    ring(x, y, r + 4, PALETTE.beacon, 3);
+    context.fillRect(x - vr * 3.4, y - vr * 3.4, vr * 6.8, vr * 6.8);
+    ring(x, y, vr + 10 + ((t * 26) % 26), 'rgba(255,209,102,0.7)', 2);
+    ring(x, y, vr + 4, PALETTE.beacon, 3);
     // A four-point star with a pulsing halo — a beacon, not an X in a
     // circle (the old glyph read as a close/error button).
-    const starR = (r + 2) * pulse;
+    const starR = (vr + 2) * pulse;
     const innerR = starR * 0.26;
+    recordWorld('beacon-star', 'Ancient Beacon', x - starR, y - starR, x + starR, y + starR);
     context.fillStyle = '#fff3c4';
     context.beginPath();
     for (let i = 0; i < 8; i += 1) {
@@ -480,10 +638,12 @@ export function createRenderer(canvas) {
     context.fill();
     disc(x, y, 5, '#ffffff');
     // The label is clamped inside the field so it never runs off the edge.
+    // It sits above the (enlarged) star, not above the rules radius.
     context.font = `700 19px ${FONT}`;
     const labelW = context.measureText('✦ ANCIENT BEACON').width;
     const labelX = Math.max(labelW / 2 + 8, Math.min(x, FIELD.width - labelW / 2 - 8));
-    text('✦ ANCIENT BEACON', labelX, y - r - 22, 19, PALETTE.beacon, 'center', '700');
+    recordWorld('beacon-label', 'Ancient Beacon', labelX - labelW / 2, y - starR - 22 - 19, labelX + labelW / 2, y - starR - 22 + 5);
+    text('✦ ANCIENT BEACON', labelX, y - starR - 22, 19, PALETTE.beacon, 'center', '700');
   }
 
   function drawAsteroids(state) {
@@ -529,6 +689,10 @@ export function createRenderer(canvas) {
     const up = state.upgrades;
     const blink = s.invulnerable > 0 && Math.floor(s.invulnerable * 10) % 2 === 0;
     if (blink) return;
+    // Conservative box around the drawn ship (hull ±26, flame to +45 along
+    // the axis, all ×1.35 draw scale): the element test checks this rect
+    // against screen-space panels.
+    recordWorld('ship', 'ship', s.x - 40, s.y - 40, s.x + 40, s.y + 40);
     context.save();
     context.translate(s.x, s.y);
     context.rotate(s.angle + Math.PI / 2);
@@ -633,7 +797,7 @@ export function createRenderer(canvas) {
     // Refuel glow.
     if (state.refuelling) {
       context.globalAlpha = 0.5 + 0.3 * Math.sin(state.elapsed * 6);
-      text('⛽ MENGISI BAHAN BAKAR…', s.x, s.y - 46, 16, PALETTE.fuel, 'center', '700');
+      drawRich(`${FUEL_TOKEN} MENGISI BAHAN BAKAR…`, s.x, s.y - 46, 16, PALETTE.fuel, 'center', '700');
       context.globalAlpha = 1;
     }
   }
@@ -700,16 +864,18 @@ export function createRenderer(canvas) {
     context.arc(s.x, s.y, rr, 0, Math.PI * 2);
     context.stroke();
     context.restore();
-    const label = '⛽ JANGKAUAN';
-    context.font = `700 15px ${FONT}`;
-    const w = context.measureText(label).width;
+    const label = `${FUEL_TOKEN} JANGKAUAN`;
+    const w = richWidth(label, 15, '700');
     // The label sits on top of the ring — clamped to y 64, just below the
     // TARGET line, so a huge ring never pushes it onto that line. In
     // close-up framings the ring's top is off-frame and the label with it,
-    // which is fine: the ring itself is the message there.
+    // which is fine: the ring itself is the message there. (V2.1 #5f: the
+    // icon's width is measured now, so it can no longer collide with the
+    // word — V2 measured the label without the emoji's width.)
     const ly = Math.max(64, s.y - rr - 10);
     const lx = Math.max(w / 2 + 12, Math.min(s.x, FIELD.width - w / 2 - 12));
-    text(label, lx, ly, 15, state.fuel < LOW_FUEL ? PALETTE.danger : PALETTE.fuel, 'center', '700');
+    recordWorld('range-label', 'JANGKAUAN', lx - w / 2, ly - 15, lx + w / 2, ly + 4);
+    drawRich(label, lx, ly, 15, state.fuel < LOW_FUEL ? PALETTE.danger : PALETTE.fuel, 'center', '700');
   }
 
   function drawRoute(state) {
@@ -739,21 +905,33 @@ export function createRenderer(canvas) {
     context.globalAlpha = 1;
     // The leg's fuel price, on the line itself (V2 #2): no guessing. Not
     // drawn when the ship is nearly on the target — there the pill would sit
-    // on the target itself (the beacon star, in the winning frame).
+    // on the target itself (the beacon star, in the winning frame). And not
+    // drawn when the target is off-frame (V2.1 #5): the pill sits at the
+    // route's midpoint, which for an off-frame target lands anywhere —
+    // in the scan shot it landed under the left-edge banner. The TARGET
+    // line up top still carries the price, so nothing is lost.
     const d = Math.sqrt((tx - s.x) ** 2 + (ty - s.y) ** 2);
-    if (d >= 120) {
+    let targetVisible = true;
+    if (state.beacon.revealed) {
+      const vr = state.beacon.r * BEACON_DRAW_SCALE + 4;
+      targetVisible = state.beacon.x - vr >= viewWorld.left && state.beacon.x + vr <= viewWorld.right
+        && state.beacon.y - vr >= viewWorld.top && state.beacon.y + vr <= viewWorld.bottom;
+    } else if (state.target >= 0) {
+      targetVisible = planetVisible(state.planets[state.target]);
+    }
+    if (d >= 120 && targetVisible) {
       const cost = fuelCostFor(d, scanSeconds);
-      const label = `⛽ ~${cost}`;
-      context.font = `700 17px ${FONT}`;
-      const w = context.measureText(label).width + 18;
+      const label = `${FUEL_TOKEN} ~${cost}`;
+      const w = richWidth(label, 17, '700') + 18;
       const mx = Math.max(w / 2 + 8, Math.min((s.x + tx) / 2, FIELD.width - w / 2 - 8));
       const my = Math.max(28, Math.min((s.y + ty) / 2, FIELD.height - 16));
+      recordWorld('route-pill', 'route cost', mx - w / 2, my - 15, mx + w / 2, my + 11);
       context.fillStyle = 'rgba(8,16,38,0.88)';
       context.fillRect(mx - w / 2, my - 15, w, 26);
       context.strokeStyle = color;
       context.lineWidth = 1.5;
       context.strokeRect(mx - w / 2 + 0.5, my - 15 + 0.5, w - 1, 25);
-      text(label, mx, my + 4, 17, '#ffffff', 'center', '700');
+      drawRich(label, mx, my + 4, 17, '#ffffff', 'center', '700');
     }
   }
 
@@ -793,12 +971,16 @@ export function createRenderer(canvas) {
     context.arc(p.x, p.y, rr - 8, 0, Math.PI * 2);
     context.stroke();
     context.globalAlpha = 1;
-    text(`MEMINDAI ${p.name.toUpperCase()}… ${Math.floor(prog * 100)}%`, p.x, p.y - rr - 14, 19, '#bfe9ff', 'center', '700');
+    const scanText = `MEMINDAI ${p.name.toUpperCase()}… ${Math.floor(prog * 100)}%`;
+    const scanW = measureWidth(scanText, 19, '700');
+    recordWorld('scan-text', 'scan progress', p.x - scanW / 2, p.y - rr - 14 - 19, p.x + scanW / 2, p.y - rr - 14 + 5);
+    text(scanText, p.x, p.y - rr - 14, 19, '#bfe9ff', 'center', '700');
   }
 
   function drawMinimap(state) {
     const x0 = FIELD.width - MAP_W - 20;
     const y0 = FIELD.height - MAP_H - 20;
+    record('panel-minimap', 'minimap', x0, y0, x0 + MAP_W, y0 + MAP_H);
     panel(x0, y0, MAP_W, MAP_H);
     text('PETA', x0 + MAP_W - 10, y0 + 20, 14, PALETTE.muted, 'right', '700');
     const sx = MAP_W / FIELD.width;
@@ -846,6 +1028,7 @@ export function createRenderer(canvas) {
     context.textBaseline = 'alphabetic';
     // Top-left: fuel + hull bars, bigger than V1 (280x24, 20px labels), then
     // the big resource numbers. Fewer elements, larger type (V2 #5).
+    record('hud-fuel', 'FUEL bar', 24, 24, 380, 72);
     text('FUEL', 24, 38, 20, PALETTE.muted, 'left', '700');
     bar(24, 46, 280, 24, state.fuel / state.fuelMax, state.fuel < LOW_FUEL ? PALETTE.danger : PALETTE.fuel);
     // The values get a dark backing (V2 #5): in close-up framings a bright
@@ -857,11 +1040,16 @@ export function createRenderer(canvas) {
     context.fillRect(308, 48, context.measureText(fuelText).width + 12, 24);
     context.fillRect(308, 104, context.measureText(hullText).width + 12, 24);
     text(fuelText, 314, 66, 20, PALETTE.text, 'left', '600');
+    record('hud-hull', 'HULL bar', 24, 80, 380, 128);
     text('HULL', 24, 94, 20, PALETTE.muted, 'left', '700');
     bar(24, 102, 280, 24, state.hull / state.hullMax, PALETTE.hull);
     text(hullText, 314, 122, 20, PALETTE.text, 'left', '600');
     // Indented 10px: a fixed star sits at (18.6, 211) and read as a bullet
     // stuck to the R of RELIK.
+    const he3W = measureWidth(`He-3  ${state.he3}`, 36, '800');
+    const relikW = measureWidth(`RELIK  ${state.relics}/3`, 36, '800');
+    record('hud-he3', 'He-3', 34, 146, 34 + he3W, 182);
+    record('hud-relik', 'RELIK', 34, 186, 34 + relikW, 222);
     text(`He-3  ${state.he3}`, 34, 182, 36, PALETTE.he3, 'left', '800');
     text(`RELIK  ${state.relics}/3`, 34, 222, 36, PALETTE.relic, 'left', '800');
     // No separate mission line (V2 #5): the TARGET line up top already says
@@ -869,23 +1057,30 @@ export function createRenderer(canvas) {
     // print over planet labels in close-up framings.
     if (state.fuel < LOW_FUEL) {
       const flash = Math.sin(state.elapsed * 6) > 0;
-      if (flash) text('⚠ FUEL RENDAH — isi di Arunika / Senja!', 24, 254, 19, PALETTE.danger, 'left', '700');
+      if (flash) {
+        const warnW = measureWidth('⚠ FUEL RENDAH — isi di Arunika / Senja!', 19, '700');
+        record('hud-warn', 'FUEL RENDAH', 24, 235, 24 + warnW, 254);
+        text('⚠ FUEL RENDAH — isi di Arunika / Senja!', 24, 254, 19, PALETTE.danger, 'left', '700');
+      }
     }
 
     // Top-right: the discovery log. Lines WRAP to fit (V2 #5) — never cut
     // with "…". Whole entries only: the newest entries are kept while their
     // wrapped lines fit the 6-line budget, so a line never dangles as a lone
-    // "-10" with its first half scrolled away.
+    // "-10" with its first half scrolled away. Entries carry the fuel-cell
+    // token (V2.1 #2): wrapRich counts the icon's width, drawRichSegments
+    // draws it in place.
+    record('panel-log', 'discovery log', FIELD.width - LOG_W - 20, 20, FIELD.width - 20, 20 + LOG_H);
     panel(FIELD.width - LOG_W - 20, 20, LOG_W, LOG_H);
     text('✦ DISCOVERY LOG', FIELD.width - LOG_W - 4, 48, 20, PALETTE.text, 'left', '800');
-    const entryLines = state.log.slice(-4).map((entry) => wrapText(entry.text, LOG_W - 24, 17));
+    const entryLines = state.log.slice(-4).map((entry) => wrapRich(entry.text, LOG_W - 24, 17));
     const shown = [];
     for (let i = entryLines.length - 1; i >= 0; i -= 1) {
       if (shown.length + entryLines[i].length > 6) break;
       shown.unshift(...entryLines[i]);
     }
     for (let i = 0; i < shown.length; i += 1) {
-      text(shown[i], FIELD.width - LOG_W - 4, 78 + i * 21, 17, '#d7e2ff', 'left');
+      drawRichSegments(shown[i], FIELD.width - LOG_W - 4, 78 + i * 21, 17, '#d7e2ff', 'left');
     }
 
     // Bottom-left: upgrades + controls — only while playing (V2 #3): on the
@@ -900,42 +1095,52 @@ export function createRenderer(canvas) {
       text('WASD/Panah terbang  ·  E pindai  ·  1/2/3 upgrade  ·  P jeda  ·  M suara', 24, FIELD.height - 28, 16, PALETTE.muted, 'left');
     }
 
-    // Top-centre: the active target, with its fuel price (V2 #2).
+    // Top-centre: the active target, with its fuel price (V2 #2). The price
+    // carries the fuel-cell icon (V2.1 #2) — drawn by drawRich, measured by
+    // richWidth, so the centred line is truly centred.
     let targetText = '';
     if (state.beacon.revealed) {
       const d = Math.round(Math.sqrt((state.beacon.x - state.ship.x) ** 2 + (state.beacon.y - state.ship.y) ** 2));
-      targetText = `TARGET: ✦ Ancient Beacon — ${d}u · ⛽ ~${fuelCostFor(d, 0)}`;
+      targetText = `TARGET: ✦ Ancient Beacon — ${d}u · ${FUEL_TOKEN} ~${fuelCostFor(d, 0)}`;
     } else if (state.target >= 0) {
       const p = state.planets[state.target];
       const d = Math.round(Math.sqrt((p.x - state.ship.x) ** 2 + (p.y - state.ship.y) ** 2));
-      targetText = `TARGET: ${p.name} — ${d}u · ⛽ ~${fuelCostFor(d, p.scanTime)}${p.scanned ? ' (sudah dipindai)' : ''}`;
+      targetText = `TARGET: ${p.name} — ${d}u · ${FUEL_TOKEN} ~${fuelCostFor(d, p.scanTime)}${p.scanned ? ' (sudah dipindai)' : ''}`;
     }
-    if (targetText !== '') text(targetText, FIELD.width / 2, 44, 19, '#ffffff', 'center', '700');
+    if (targetText !== '') {
+      const tw = richWidth(targetText, 19, '700');
+      record('hud-target', 'TARGET', FIELD.width / 2 - tw / 2, 44 - 19, FIELD.width / 2 + tw / 2, 44 + 5);
+      drawRich(targetText, FIELD.width / 2, 44, 19, '#ffffff', 'center', '700');
+    }
 
     drawMinimap(state);
   }
 
-  /** The ONE banner (V2 #3): a strip on the right edge, never the centre.
-   * Its slot (x 912-1264, y 286-378) clears every planet in the map view —
-   * Baskara's disc ends at y 272, Sagara's starts at y 384 — and the sub
-   * wraps to two lines instead of running off the panel. The old centred
-   * banner and the centred result card are gone: they covered planets. */
+  /** The ONE banner (V2 #3, slot moved V2.1 #5a): a strip on the LEFT edge,
+   * mid-height (x 16-368, y 380-472). V2's right-edge slot (x 912-1264,
+   * y 286-378) covered Baskara's ring and hid its label in the map view.
+   * The new slot sits between Niskala's label (ends y 373) and Arunika's
+   * disc (starts y 479) in the map view — verified in all four shots by the
+   * element test, not just shot 1. The sub wraps to two lines instead of
+   * running off the panel. The old centred banner and the centred result
+   * card are gone: they covered planets. */
   function drawBanner(state) {
     if (state.banner === null || state.elapsed > state.banner.until) return;
     const b = state.banner;
     const w = 352;
-    const x = FIELD.width - w - 16;
-    const y = 286;
+    const x = 16;
+    const y = 380;
     const h = 92;
+    record('panel-banner', 'banner', x, y, x + w, y + h);
     context.fillStyle = 'rgba(8,16,38,0.92)';
     context.fillRect(x, y, w, h);
     context.strokeStyle = PALETTE.beacon;
     context.lineWidth = 2;
     context.strokeRect(x + 1, y + 1, w - 2, h - 2);
     text(b.title, x + w / 2, y + 32, 23, PALETTE.beacon, 'center', '800');
-    const subLines = wrapText(b.sub, w - 24, 15).slice(0, 2);
+    const subLines = wrapRich(b.sub, w - 24, 15).slice(0, 2);
     for (let i = 0; i < subLines.length; i += 1) {
-      text(subLines[i], x + w / 2, y + 58 + i * 19, 15, '#ffffff', 'center');
+      drawRichSegments(subLines[i], x + w / 2, y + 58 + i * 19, 15, '#ffffff', 'center');
     }
   }
 
@@ -953,7 +1158,10 @@ export function createRenderer(canvas) {
     if (state.anomalyWarning) {
       // Top-centre, under the target line (V2): the old centred y=300 text
       // sat on top of whatever the camera framed.
-      text('⚠ RADIASI ANOMALI — lambung terkikis!', FIELD.width / 2, 72, 19, PALETTE.danger, 'center', '700');
+      const warn = '⚠ RADIASI ANOMALI — lambung terkikis!';
+      const ww = measureWidth(warn, 19, '700');
+      record('hud-danger', 'anomaly warning', FIELD.width / 2 - ww / 2, 72 - 19, FIELD.width / 2 + ww / 2, 72 + 5);
+      text(warn, FIELD.width / 2, 72, 19, PALETTE.danger, 'center', '700');
     }
   }
 
@@ -961,9 +1169,13 @@ export function createRenderer(canvas) {
     const w = 680;
     const h = 190 + lines.length * 36;
     const x = (FIELD.width - w) / 2;
-    // dy shifts the panel down (win/lose screens: +211 puts the panel at the
-    // bottom so the beacon and the ship stay visible above it).
+    // dy shifts the panel (win/lose: a negative dy puts it at the TOP,
+    // y 20, so the beacon, the ship and the planets stay visible below it —
+    // V2.1 #4. V2 put it at the bottom (dy +211, y 440-702) where it covered
+    // Samara's disc and label. The title screen and pause keep dy 0,
+    // centred.)
     const y = (FIELD.height - h) / 2 + (dy || 0);
+    record('panel-end', title, x, y, x + w, y + h);
     panel(x, y, w, h);
     text(title, FIELD.width / 2, y + 74, 46, accent || PALETTE.text, 'center', '800');
     context.textBaseline = 'alphabetic';
@@ -976,6 +1188,7 @@ export function createRenderer(canvas) {
   /** Paint one frame: the field through the camera, then the HUD (screen
    * space) or a panel for the screen the game is on. */
   function draw(state, screen, best) {
+    rects = [];
     context.setTransform(1, 0, 0, 1, 0, 0);
     context.fillStyle = PALETTE.backdrop;
     context.fillRect(0, 0, canvas.width, canvas.height);
@@ -1007,7 +1220,11 @@ export function createRenderer(canvas) {
       text('Beyond the Forgotten Stars', FIELD.width / 2, 128, 24, PALETTE.relic, 'center', '600');
       return;
     }
-    drawHud(state, screen);
+    // The HUD is drawn only while playing or paused (V2.1 #4): on the end
+    // screens the win/lose panel now sits at the TOP, where the fuel bars,
+    // the TARGET line and the log used to be — drawing the HUD under it
+    // would print straight through the panel.
+    if (screen === SCREEN_PLAY || screen === SCREEN_PAUSED) drawHud(state, screen);
     if (screen !== SCREEN_WIN && screen !== SCREEN_LOSE) {
       // The end panels already say everything; the banner would bleed through them.
       drawBanner(state);
@@ -1015,13 +1232,14 @@ export function createRenderer(canvas) {
     if (screen === SCREEN_PAUSED) {
       drawPanelScreen('JEDA', ['Kapal menunggu di kehampaan.'], 'Tekan P untuk lanjut', PALETTE.text);
     } else if (screen === SCREEN_WIN) {
-      // Two lines, panel at the bottom (dy 211): the beacon star and the ship
-      // stay visible above it instead of hiding behind a centred panel (V2 #3).
+      // Two lines, panel at the TOP (dy -209): the beacon star, the ship and
+      // every planet stay visible below it instead of hiding behind a bottom
+      // panel (V2 #3's bottom panel covered Samara — V2.1 #4).
       const lines = [
         `Tempat dipindai: ${state.scannedCount} / 8      Helium-3: ${state.he3}      Relik: 3 / 3`,
         `Waktu: ${Math.floor(state.elapsed)} detik — gugus ini punya nama lagi.`,
       ];
-      drawPanelScreen('✦ BEACON DITEMUKAN ✦', lines, 'Tekan Spasi untuk ekspedisi baru', PALETTE.beacon, 211);
+      drawPanelScreen('✦ BEACON DITEMUKAN ✦', lines, 'Tekan Spasi untuk ekspedisi baru', PALETTE.beacon, -209);
     } else if (screen === SCREEN_LOSE) {
       const reason = state.over === 'lose-fuel'
         ? 'Bahan bakar habis — kapal hanyut di kehampaan.'
@@ -1031,7 +1249,7 @@ export function createRenderer(canvas) {
         `Tempat dipindai: ${state.scannedCount} / 8      Helium-3: ${state.he3}`,
         `Relik: ${state.relics} / 3`,
       ];
-      drawPanelScreen('KAPAL HILANG', lines, 'Tekan Spasi untuk mencoba lagi', PALETTE.danger, 211);
+      drawPanelScreen('KAPAL HILANG', lines, 'Tekan Spasi untuk mencoba lagi', PALETTE.danger, -191);
     }
   }
 
@@ -1051,6 +1269,10 @@ export function createRenderer(canvas) {
 
   resize();
   window.addEventListener('resize', resize);
-  return { draw, setCamera, followCamera, screenToWorld };
+  return {
+    draw, setCamera, followCamera, screenToWorld,
+    // The last frame's element rects (V2.1 #5), for the automated position test.
+    getRects() { return rects; },
+  };
 }
 

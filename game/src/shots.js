@@ -8,13 +8,17 @@
 // V2 (5 Des 2026): the four shots are four DIFFERENT framings, not one map
 // from one camera —
 //   launch: the route map (full field, zoom 1.0, range ring + route + cost),
-//   scan:   a close-up scan (camera zoom 1.6 on ship + Samara, scan rings),
-//   deep:   danger + critical fuel (camera zoom 1.08 on Baskara, red vignette),
-//   beacon: the Beacon found (camera zoom 1.4 on the beacon, win panel below).
+//   scan:   a close-up scan (camera zoom 1.70 on ship + Samara, scan rings),
+//   deep:   the impact (camera zoom 1.55 on the ship ramming a ring rock),
+//   beacon: the Beacon found (camera zoom 1.75 on the beacon, win panel top).
+// V2.1 (5 Des 2026): scan 1.6→1.70 (Candramawa's label clear of the
+// minimap; 1.75 culled Candramawa entirely), deep re-staged as a real
+// asteroid collision, beacon 1.4→1.75 with the win panel moved to the top
+// and the beacon drawn 1.4x.
 // Each shot returns its camera {cx, cy, zoom} with the staged state, so the
 // renderer snaps to it — no drift, the same seed always gives the same frame.
 import { FIELD, STEP } from './config.js';
-import { EVENT_OVER, fuelCostFor } from './world.js';
+import { EVENT_HIT, EVENT_OVER, fuelCostFor } from './world.js';
 import { SCREEN_LOSE, SCREEN_PLAY, SCREEN_WIN } from './render.js';
 
 const MAX_SECONDS = 240;
@@ -182,6 +186,81 @@ function clampCamera(cx, cy, zoom) {
 }
 
 /**
+ * The deep shot's second phase (V2.1 #3): after the Baskara scan, ram the
+ * NEAREST ring rock (ring === 3 — they orbit close to the ship at the scan
+ * standoff) and freeze the frame on the collision. The hit comes from the
+ * real world.step, never staged by hand: the ship is steered at the rock's
+ * predicted position, thrusting only while fuel > 0.5 so the tank never
+ * burns its last drop, and the frame stops one step after the hit — the
+ * ship visible again (the blink phase hides it on the exact hit step),
+ * the impact burst still alive, and the FUEL RENDAH flash on.
+ * Measured on seed 7 (probe-ram.txt): nearest ring rock 45u away at scan
+ * end, hit 1.1s later at fuel 0.4, hull 60, 29 burst particles alive.
+ */
+function stageDeepShot(world, pilot) {
+  const state = world.state;
+  // Phase 1: the V2 route — Kirana, Samara, Baskara, no refuel — until the
+  // Baskara scan completes and the tank is critical.
+  for (let i = 0; i < MAX_SECONDS / STEP; i += 1) {
+    const events = world.step(STEP, pilot(), false);
+    if (events & EVENT_OVER) break;
+    if (state.planets[3].scanned) break;
+  }
+  // Phase 2: ram the nearest ring rock.
+  let hitAt = null;
+  for (let i = 0; i < 30 / STEP && hitAt === null; i += 1) {
+    if (state.over !== null) break;
+    let best = null;
+    let bestD = Infinity;
+    for (const a of state.asteroids) {
+      if (a.ring !== 3) continue;
+      const dd = dist2(state.ship.x, state.ship.y, a.x, a.y);
+      if (dd < bestD) { bestD = dd; best = a; }
+    }
+    let ctl = NO_CTL;
+    if (best !== null) {
+      // Lead the rock: aim where it will be when the ship gets there.
+      const lead = Math.min(1.5, bestD / 250);
+      ctl = steer(state, best.x + best.vx * lead, best.y + best.vy * lead, false);
+      // Never burn the last fuel: below 0.5 the ship coasts and turns only.
+      if (state.fuel <= 0.5) ctl.thrust = false;
+    }
+    const events = world.step(STEP, ctl, false);
+    if (events & EVENT_HIT) hitAt = state.elapsed;
+  }
+  // Phase 3: freeze the frame — ship visible, burst alive, warning flashing.
+  if (hitAt !== null) {
+    for (let i = 0; i < 1.5 / STEP; i += 1) {
+      const s = state.ship;
+      const visible = !(s.invulnerable > 0 && Math.floor(s.invulnerable * 10) % 2 === 0);
+      const burstAlive = state.particles.some((p) => p.active);
+      const warnOn = Math.sin(state.elapsed * 6) > 0;
+      if (visible && burstAlive && warnOn) break;
+      if (state.elapsed - hitAt > 1.0 && visible && burstAlive) break;
+      if (state.over !== null) break;
+      world.step(STEP, NO_CTL, false);
+    }
+  }
+  // Close-up on the ship (zoom 1.55). The centre sits 175u WEST of the ship:
+  // that pushes Baskara's ring just past the frame's right edge, so the
+  // giant is fully OUT of the frame instead of half behind the log panel
+  // (V2.1 #5c — no framing at any zoom keeps Baskara in-frame and clear of
+  // the top-right log panel; the label-aware culling drops it cleanly).
+  // The station stays in frame, upper left, as the shot's second landmark.
+  // 175u (not 125u): the station label is 236px wide on screen, so at 125u
+  // its left corner sat under the FUEL RENDAH warning (x 24-405); at 175u
+  // the label starts at x ~414, ~9px clear of the warning. (125u and 160u
+  // both still overlapped — the label is wider than first estimated.)
+  const camera = clampCamera(state.ship.x - 175, state.ship.y, 1.55);
+  const over = state.over;
+  return {
+    screen: over === 'win' ? SCREEN_WIN : over !== null ? SCREEN_LOSE : SCREEN_PLAY,
+    best: state.he3,
+    camera,
+  };
+}
+
+/**
  * Set `world` to the named scene and return the screen to draw over it, the
  * best score to show, and the camera to snap to. Unknown names stage the
  * launch scene.
@@ -195,7 +274,7 @@ export function stageShot(name, world) {
 
   if (name === 'scan') {
     // CLOSE-UP SCAN: finish scanning Samara and catch the scan rings and the
-    // edge banner while they are up. Camera zoom 1.6, hand-framed on Samara
+    // edge banner while they are up. Camera zoom 1.70, hand-framed on Samara
     // (see the camera block below).
     pilot = makePilot(world, [
       { kind: 'scan', planet: 1 },
@@ -203,21 +282,17 @@ export function stageShot(name, world) {
     ]);
     stop = () => state.planets[2].scanned && state.planets[2].scanFlash > 0.7;
   } else if (name === 'deep') {
-    // DANGER + CRITICAL FUEL: two scans (Kirana, Samara), then straight to
-    // the ringed giant — no refuel stop. With the V2 drain the tank is nearly
-    // dry at Baskara on this route alone (the V1 detour leg is gone: the
-    // drain, not the detour, makes the fuel critical now). Camera zoom 1.08
-    // on Baskara (see the camera block below).
+    // DANGER + CRITICAL FUEL, re-staged V2.1 #3: two scans (Kirana, Samara),
+    // then straight to the ringed giant — no refuel stop — and after the
+    // Baskara scan the ship RAMS the nearest ring rock. The frame freezes
+    // on the impact: burst alive, ship visible, fuel critical. See
+    // stageDeepShot above for the phases and the camera.
     pilot = makePilot(world, [
       { kind: 'scan', planet: 1 },
       { kind: 'scan', planet: 2 },
       { kind: 'scan', planet: 3 },
     ], true);
-    // Fuel < 30 is the game's own LOW_FUEL line, so the warning + vignette
-    // are on in the frame. The elapsed fallback covers a seed where the tank
-    // lands just above 30 after the scan (seed 13: 26,1 — fires on fuel;
-    // a seed at 31 would otherwise drift to MAX_SECONDS like V1's did).
-    stop = () => state.planets[3].scanned && (state.fuel < 30 || state.elapsed > 40);
+    return stageDeepShot(world, pilot);
   } else if (name === 'beacon') {
     // All three relics, then the beacon: the winning frame. The pilot refuels
     // on the way (V2: two stops — the tank cannot carry the whole route any
@@ -261,18 +336,25 @@ export function stageShot(name, world) {
   // a half-disc at the edge reads as a defect, an absent planet does not.
   if (name === 'scan') {
     // Samara centred, the ship approaching from the left; Arunika, Niskala
-    // and Kirana fully out of frame, Candramawa fully in.
-    camera = clampCamera(650, 495, 1.6);
-  } else if (name === 'deep') {
-    // Baskara big on the right, the whole field's width still in frame:
-    // every planet, label and the full ring fit. Zoom 1.08, centre (656,387):
-    // cy 387 is the highest the clamp allows and lifts Baskara's He-3 label
-    // just clear of the edge banner (3px); zoom 1.06 fit the width better
-    // but hid that label behind the banner. Niskala's label backing grazes
-    // the left edge — its text stays fully readable.
-    camera = clampCamera(656, 387, 1.08);
+    // and Kirana fully out of frame, Candramawa fully in. Zoom 1.70, centre
+    // (652,508): the zoom is bracketed both ways — above 1.663 so cy at its
+    // clamp max lifts Candramawa's label clear of the minimap (V2.1 #5e;
+    // at V2's 1.6/495 the label sat 16px behind it), below 1.746 so the
+    // ship's left edge (x 381) and the label's right edge (x 1269) both
+    // still fit between the banner (ends 368) and the frame edge (1280).
+    // At 1.75 the culling dropped Candramawa entirely (label right 1022
+    // past the view edge 1011) — a close-up without the second planet.
+    // Label bottom sits 2.6px above the minimap; ship 13px clear of the
+    // banner; Samara at screen x ~637, centred.
+    camera = clampCamera(652, 508, 1.70);
   } else if (name === 'beacon') {
-    camera = clampCamera(state.beacon.x, state.beacon.y, 1.4);
+    // The Beacon found, reframed V2.1 #4: zoom 1.75 clamped on the beacon,
+    // cy 441 — the beacon star sits below the top-placed win panel with
+    // 7px to spare, Samara's disc and label fall left of the panel
+    // (screen x 88-284, panel starts at 300), Candramawa and Sagara are
+    // fully in frame below the panel, Baskara is fully out. The beacon
+    // itself is drawn 1.4x (render.js), so it dominates the frame.
+    camera = clampCamera(910, 441, 1.75);
   } else {
     camera = { cx: FIELD.width / 2, cy: FIELD.height / 2, zoom: 1 };
   }
