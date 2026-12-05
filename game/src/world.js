@@ -270,7 +270,7 @@ export function createWorld(random) {
         };
       } else {
         const next = nextDestination();
-        if (next !== null) log(`→ Rute baru: ${next.name} — ${next.dist}u · ${FUEL_TOKEN} ~${next.cost}`);
+        if (next !== null) log(`→ ${next.name} — ${next.dist}u · ${FUEL_TOKEN} ~${next.cost}`);
         state.banner = {
           title: '◈ RELIK DITEMUKAN',
           sub: next !== null
@@ -281,7 +281,7 @@ export function createWorld(random) {
       }
     } else {
       const next = nextDestination();
-      if (next !== null) log(`→ Rute baru: ${next.name} — ${next.dist}u · ${FUEL_TOKEN} ~${next.cost}`);
+      if (next !== null) log(`→ ${next.name} — ${next.dist}u · ${FUEL_TOKEN} ~${next.cost}`);
       state.banner = {
         title: `✦ ${planet.name.toUpperCase()} DIPINDAI`,
         sub: next !== null

@@ -26,11 +26,20 @@ export const SCREEN_LOSE = 'lose';
  * banner; in deep it clears the station label (starts x ~468 with the new
  * -250 deep camera offset) and the FUEL RENDAH warning (ends y 254).
  * Nothing else in the HUD moved: FUEL/HULL, He-3/RELIK, TARGET, minimap
- * and banner keep their V2/V2.1 places. Entries are 15px, 4-line budget. */
+ * and banner keep their V2/V2.1 places. Entries are 15px, 4-line budget.
+ * V2.3 #1: entries 15px → 17px so the log reads on the contact sheet
+ * (cover 768x432) — one judge called the V2.2 log "nyaris tak terbaca".
+ * The bigger type fits WITHOUT covering a planet because the panel only
+ * grows into measured empty space: up to y 256 (2px below the deep shot's
+ * FUEL RENDAH warning, which ends y 254), down to y 378 (2px above the
+ * banner, which starts y 380), right to x 412 (2px left of the deep
+ * station label, which starts x 414.2). Header 17px, entries 17px,
+ * 20px leading, 4-line budget kept. LOG_X stays 204 (Niskala's label
+ * ends x 194). */
 const LOG_X = 204;
-const LOG_Y = 264;
-const LOG_W = 200;
-const LOG_H = 108;
+const LOG_Y = 256;
+const LOG_W = 208;
+const LOG_H = 122;
 const MAP_W = 208;
 const MAP_H = 118;
 
@@ -46,6 +55,24 @@ export function createRenderer(canvas) {
   // field, 1.6 a close-up. The centre is clamped so the view never leaves the
   // field — a framed planet is never cut by the edge.
   const camera = { cx: FIELD.width / 2, cy: FIELD.height / 2, zoom: 1 };
+
+  /** The banner slot (V2.3 #2): default left edge, mid-height (16, 380),
+   * 352x92 — the V2/V2.1 slot, unchanged for live play and for the launch,
+   * deep and beacon shots. The scan shot overrides it (setBannerSlot,
+   * called from main.js runShot): its route pill sits at screen ~(135, 436),
+   * the midpoint of the ship→Arunika leg, which is exactly inside the
+   * default slot — V2.2 hid the pill instead, and the brief asks for the
+   * banner to move so the pill reads. The scan override slides the banner
+   * down the same left column to (16, 480): still clear of the ship
+   * (starts x 381) and of Samara, 33px below the pill. */
+  const BANNER_W = 352;
+  const BANNER_H = 92;
+  let bannerX = 16;
+  let bannerY = 380;
+  function setBannerSlot(x, y) {
+    bannerX = x;
+    bannerY = y;
+  }
 
   // Fixed starfield and nebula, from a fixed seed so every run paints the same sky.
   const rng = createRandom(20261204);
@@ -1042,10 +1069,14 @@ export function createRenderer(canvas) {
     // The leg's fuel price, on the line itself (V2 #2): no guessing. Not
     // drawn when the ship is nearly on the target — there the pill would sit
     // on the target itself (the beacon star, in the winning frame). And not
-    // drawn when the target is off-frame (V2.1 #5): the pill sits at the
-    // route's midpoint, which for an off-frame target lands anywhere —
-    // in the scan shot it landed under the left-edge banner. The TARGET
-    // line up top still carries the price, so nothing is lost.
+    // drawn when the target is off-frame AND the pill would land under a
+    // panel (V2.1 #5, relaxed V2.3 #2): the pill sits at the route's
+    // midpoint, which for an off-frame target lands anywhere — in the scan
+    // shot it landed under the left-edge banner, so V2.2 hid it entirely.
+    // V2.3 moves the scan banner down to (16, 480) and lets the pill show
+    // whenever its own rect is clear of the log, the banner (at its current
+    // slot) and the minimap — the TARGET line up top still carries the
+    // price, so nothing is lost when it stays hidden.
     const d = Math.sqrt((tx - s.x) ** 2 + (ty - s.y) ** 2);
     let targetVisible = true;
     if (state.beacon.revealed) {
@@ -1055,12 +1086,22 @@ export function createRenderer(canvas) {
     } else if (state.target >= 0) {
       targetVisible = planetVisible(state.planets[state.target]);
     }
-    if (d >= 120 && targetVisible) {
-      const cost = fuelCostFor(d, scanSeconds);
-      const label = `${FUEL_TOKEN} ~${cost}`;
-      const w = richWidth(label, 17, '700') + 18;
-      const mx = Math.max(w / 2 + 8, Math.min((s.x + tx) / 2, FIELD.width - w / 2 - 8));
-      const my = Math.max(28, Math.min((s.y + ty) / 2, FIELD.height - 16));
+    const cost = fuelCostFor(d, scanSeconds);
+    const label = `${FUEL_TOKEN} ~${cost}`;
+    const w = richWidth(label, 17, '700') + 18;
+    const mx = Math.max(w / 2 + 8, Math.min((s.x + tx) / 2, FIELD.width - w / 2 - 8));
+    const my = Math.max(28, Math.min((s.y + ty) / 2, FIELD.height - 16));
+    // Screen-space pill rect, against the three opaque panels (same set
+    // the element test enforces): log, banner at its current slot, minimap.
+    const pillA = w2s(mx - w / 2, my - 15);
+    const pillB = w2s(mx + w / 2, my + 11);
+    const panels = [
+      [LOG_X, LOG_Y, LOG_X + LOG_W, LOG_Y + LOG_H],
+      [bannerX, bannerY, bannerX + BANNER_W, bannerY + BANNER_H],
+      [FIELD.width - MAP_W - 20, FIELD.height - MAP_H - 20, FIELD.width - 20, FIELD.height - 20],
+    ];
+    const pillClear = !panels.some(([x0, y0, x1, y1]) => pillA.x < x1 && x0 < pillB.x && pillA.y < y1 && y0 < pillB.y);
+    if (d >= 120 && (targetVisible || pillClear)) {
       recordWorld('route-pill', 'route cost', mx - w / 2, my - 15, mx + w / 2, my + 11);
       context.fillStyle = 'rgba(8,16,38,0.88)';
       context.fillRect(mx - w / 2, my - 15, w, 26);
@@ -1225,15 +1266,15 @@ export function createRenderer(canvas) {
     // number wrap as one unit (V2.2 #5), so "~24" never lands alone.
     record('panel-log', 'discovery log', LOG_X, LOG_Y, LOG_X + LOG_W, LOG_Y + LOG_H);
     panel(LOG_X, LOG_Y, LOG_W, LOG_H);
-    text('✦ DISCOVERY LOG', LOG_X + 16, LOG_Y + 24, 16, PALETTE.text, 'left', '800');
-    const entryLines = state.log.slice(-4).map((entry) => wrapRich(entry.text, LOG_W - 24, 15));
+    text('✦ DISCOVERY LOG', LOG_X + 16, LOG_Y + 26, 17, PALETTE.text, 'left', '800');
+    const entryLines = state.log.slice(-4).map((entry) => wrapRich(entry.text, LOG_W - 24, 17));
     const shown = [];
     for (let i = entryLines.length - 1; i >= 0; i -= 1) {
       if (shown.length + entryLines[i].length > 4) break;
       shown.unshift(...entryLines[i]);
     }
     for (let i = 0; i < shown.length; i += 1) {
-      drawRichSegments(shown[i], LOG_X + 16, LOG_Y + 48 + i * 18, 15, '#d7e2ff', 'left');
+      drawRichSegments(shown[i], LOG_X + 16, LOG_Y + 50 + i * 20, 17, '#d7e2ff', 'left');
     }
 
     // Bottom-left: upgrades + controls — only while playing (V2 #3): on the
@@ -1283,20 +1324,22 @@ export function createRenderer(canvas) {
   }
 
   /** The ONE banner (V2 #3, slot moved V2.1 #5a): a strip on the LEFT edge,
-   * mid-height (x 16-368, y 380-472). V2's right-edge slot (x 912-1264,
-   * y 286-378) covered Baskara's ring and hid its label in the map view.
-   * The new slot sits between Niskala's label (ends y 373) and Arunika's
-   * disc (starts y 479) in the map view — verified in all four shots by the
-   * element test, not just shot 1. The sub wraps to two lines instead of
-   * running off the panel. The old centred banner and the centred result
-   * card are gone: they covered planets. */
+   * mid-height (x 16-368, y 380-472) by default — see the banner-slot
+   * comment by the camera: the scan shot slides it down to (16, 480) so
+   * the route pill on the ship→Arunika leg reads. V2's right-edge slot
+   * (x 912-1264, y 286-378) covered Baskara's ring and hid its label in
+   * the map view. The new slot sits between Niskala's label (ends y 373)
+   * and Arunika's disc (starts y 479) in the map view — verified in all
+   * four shots by the element test, not just shot 1. The sub wraps to two
+   * lines instead of running off the panel. The old centred banner and the
+   * centred result card are gone: they covered planets. */
   function drawBanner(state) {
     if (state.banner === null || state.elapsed > state.banner.until) return;
     const b = state.banner;
-    const w = 352;
-    const x = 16;
-    const y = 380;
-    const h = 92;
+    const w = BANNER_W;
+    const x = bannerX;
+    const y = bannerY;
+    const h = BANNER_H;
     record('panel-banner', 'banner', x, y, x + w, y + h);
     context.fillStyle = 'rgba(8,16,38,0.92)';
     context.fillRect(x, y, w, h);
@@ -1461,7 +1504,7 @@ export function createRenderer(canvas) {
   resize();
   window.addEventListener('resize', resize);
   return {
-    draw, setCamera, followCamera, screenToWorld,
+    draw, setCamera, followCamera, screenToWorld, setBannerSlot,
     // The last frame's element rects (V2.1 #5), for the automated position test.
     getRects() { return rects; },
   };

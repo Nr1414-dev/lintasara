@@ -49,6 +49,11 @@ function runShot(name) {
   // Snap the camera to the shot's framing before the first paint, so the
   // frame is exactly the staged one (V2 #4/#6).
   renderer.setCamera(scene.camera.cx, scene.camera.cy, scene.camera.zoom);
+  // V2.3 #2: in the scan shot the route pill sits at screen ~(135, 436),
+  // inside the banner's default slot — slide the banner down the same
+  // left column to (16, 480) so the pill reads. Other shots keep the
+  // default slot; live play is untouched (no ?shot=).
+  if (name === 'scan') renderer.setBannerSlot(16, 480);
   let painted = 0;
   function paint() {
     renderer.draw(world.state, scene.screen, scene.best);
