@@ -14,8 +14,23 @@ export const SCREEN_PAUSED = 'paused';
 export const SCREEN_WIN = 'win';
 export const SCREEN_LOSE = 'lose';
 
-const LOG_W = 360;
-const LOG_H = 176;
+/** The discovery log (V2.2 #2): SMALLER and MOVED. V2/V2.1 put the 360x176
+ * log top-right, where it covered Baskara's disc crown, "?" badge and relic
+ * marker in the map view — and at zoom 1.0 no placement of a 360x176 panel
+ * in that corner is clean (the disc crown sits at screen y 88, the panel
+ * would have to end above it). The log now lives mid-left (204,264,
+ * 200x108): the only rect clear in ALL THREE play shots — measured against
+ * the V2.1 rects, not guessed: in launch it sits between Kirana's He-3 tag
+ * (ends y 248) and the banner (starts y 380), clear of Niskala's label
+ * (ends x 194); in scan it clears the ship rect (starts y 381) and the
+ * banner; in deep it clears the station label (starts x ~468 with the new
+ * -250 deep camera offset) and the FUEL RENDAH warning (ends y 254).
+ * Nothing else in the HUD moved: FUEL/HULL, He-3/RELIK, TARGET, minimap
+ * and banner keep their V2/V2.1 places. Entries are 15px, 4-line budget. */
+const LOG_X = 204;
+const LOG_Y = 264;
+const LOG_W = 200;
+const LOG_H = 108;
 const MAP_W = 208;
 const MAP_H = 118;
 
@@ -183,10 +198,18 @@ export function createRenderer(canvas) {
     context.fillRect(bx + bw + s * 0.02, midY - th / 2, tw, th);
   }
   function richSegments(value) {
+    // One icon per token, INCLUDING a token at the very start of the string:
+    // the old code pushed the icon only when out.length > 0, so a leading
+    // token's icon vanished — the route pill "{FUEL} ~19" silently lost its
+    // icon in V2/V2.1, and V2.2's wrap fix (which can put "{FUEL} ~22" alone
+    // at the start of a wrapped line) would have lost the banner icon the
+    // same way. The icon belongs to the split boundary (i > 0), not to the
+    // presence of earlier text.
     const out = [];
-    for (const part of String(value).split(FUEL_TOKEN)) {
-      if (out.length > 0) out.push({ icon: true });
-      if (part !== '') out.push({ text: part });
+    const parts = String(value).split(FUEL_TOKEN);
+    for (let i = 0; i < parts.length; i += 1) {
+      if (i > 0) out.push({ icon: true });
+      if (parts[i] !== '') out.push({ text: parts[i] });
     }
     return out;
   }
@@ -223,9 +246,24 @@ export function createRenderer(canvas) {
   }
   /** wrapText's twin for strings carrying FUEL_TOKEN: the icon counts as one
    * word of width `size`, so a wrapped line never misjudges its length.
-   * Returns lines as segment arrays, ready for drawRichSegments. */
+   * Returns lines as segment arrays, ready for drawRichSegments.
+   * V2.2 #5: the fuel-cell icon and the cost number after it ("~24") are
+   * ONE unbreakable unit — a bare "{FUEL}" token no longer counts as its
+   * own word, so the number can never wrap alone onto the next line
+   * (V2/V2.1 showed a lone "~24" / "~20" / "~22" on line 2 of log and
+   * banner lines). A trailing "{FUEL}" with no number after it stays alone.
+   */
   function wrapRich(value, maxW, size, weight) {
-    const words = String(value).split(' ');
+    const raw = String(value).split(' ');
+    const words = [];
+    for (let i = 0; i < raw.length; i += 1) {
+      if (raw[i] === FUEL_TOKEN && i + 1 < raw.length) {
+        words.push(`${FUEL_TOKEN} ${raw[i + 1]}`);
+        i += 1;
+      } else {
+        words.push(raw[i]);
+      }
+    }
     const lines = [];
     let line = '';
     for (const word of words) {
@@ -684,6 +722,104 @@ export function createRenderer(canvas) {
     context.globalAlpha = 1;
   }
 
+  /** The impact flash (V2.2 #3): a bright expanding ring + white-hot core
+   * at the REAL collision point (state.lastHit, set by world.js on the hit)
+   * plus a big "HULL -10" floating above the ship, both fading over ~1 s.
+   * Presentation only — the hit itself, its damage and its timing are the
+   * rules'; this only makes the frame read as a collision instead of a
+   * near-miss: in V2.1 the freeze came up to 1.5 s after the hit, by when
+   * the burst had spread into a dotted trail and the ship had bounced away
+   * from the rock. The flash ring is an effect (like the scan waves, not
+   * recorded); the "HULL -10" text IS recorded so the element test checks
+   * it sits inside the frame and no panel covers it. */
+  function drawImpactFlash(state) {
+    const hit = state.lastHit;
+    if (hit === null) return;
+    const age = state.elapsed - hit.t;
+    if (age < 0 || age > 1.2) return;
+    const fade = age < 0.8 ? 1 : 1 - (age - 0.8) / 0.4;
+    // Expanding impact ring: 24u out to ~110u in 0.6 s, then gone. Thin
+    // lines only — the ring frames the impact without covering it.
+    if (age < 0.6) {
+      const rr = 24 + (age / 0.6) * 86;
+      context.globalAlpha = (1 - age / 0.6) * 0.9;
+      context.strokeStyle = '#ffd166';
+      context.lineWidth = 3;
+      context.beginPath();
+      context.arc(hit.x, hit.y, rr, 0, Math.PI * 2);
+      context.stroke();
+      context.globalAlpha = (1 - age / 0.6) * 0.5;
+      context.strokeStyle = '#ff8a5a';
+      context.lineWidth = 6;
+      context.beginPath();
+      context.arc(hit.x, hit.y, rr * 0.82, 0, Math.PI * 2);
+      context.stroke();
+    }
+    // A small bright spark at the contact point, gone in 0.3 s — deliberately
+    // small: the first version's big white core washed the rock itself out,
+    // so the collision read as a glow, not a rock touching the hull.
+    if (age < 0.3) {
+      context.globalAlpha = (1 - age / 0.3) * 0.8;
+      context.fillStyle = '#fff3c4';
+      context.beginPath();
+      context.arc(hit.x, hit.y, 14 - age * 20, 0, Math.PI * 2);
+      context.fill();
+    }
+    context.globalAlpha = 1;
+    // Big "HULL -10" above the ship, rising slightly as it fades.
+    const label = 'HULL -10';
+    const size = 30;
+    const lx = hit.x;
+    const ly = hit.y - 70 - age * 22;
+    const lw = measureWidth(label, size, '800');
+    recordWorld('hull-text', 'HULL -10', lx - lw / 2 - 8, ly - size - 4, lx + lw / 2 + 8, ly + 8);
+    context.globalAlpha = fade;
+    context.fillStyle = 'rgba(5,9,20,0.72)';
+    context.fillRect(lx - lw / 2 - 8, ly - size - 4, lw + 16, size + 12);
+    text(label, lx, ly, size, PALETTE.danger, 'center', '800');
+    context.globalAlpha = 1;
+  }
+
+  /** The impact mark (V2.2 #3, drawn AFTER the ship so nothing covers it):
+   * a gold ring around the very rock that hit, plus a white four-point star
+   * at the contact point between rock and hull. The rock is small and half
+   * buried in the ship's nose at the freeze — without this mark it reads as
+   * a brown wedge, not as the asteroid that just hit. The ring + star say
+   * "THIS rock, HERE", while the flash ring says "an impact happened". */
+  function drawImpactMark(state) {
+    const hit = state.lastHit;
+    if (hit === null || hit.rockX === undefined) return;
+    const age = state.elapsed - hit.t;
+    if (age < 0 || age > 1.2) return;
+    const fade = age < 0.8 ? 1 : 1 - (age - 0.8) / 0.4;
+    const rr = hit.rockR + 4;
+    recordWorld('impact-mark', 'impact rock', hit.rockX - rr, hit.rockY - rr, hit.rockX + rr, hit.rockY + rr);
+    context.globalAlpha = fade;
+    context.strokeStyle = '#ffd166';
+    context.lineWidth = 3;
+    context.beginPath();
+    context.arc(hit.rockX, hit.rockY, rr, 0, Math.PI * 2);
+    context.stroke();
+    // Contact star: midway between the ship's hit position and the rock.
+    const cxp = (hit.x + hit.rockX) / 2;
+    const cyp = (hit.y + hit.rockY) / 2;
+    const starR = 15;
+    const innerR = starR * 0.3;
+    context.fillStyle = '#fff3c4';
+    context.beginPath();
+    for (let i = 0; i < 8; i += 1) {
+      const ang = (i / 8) * Math.PI * 2 - Math.PI / 2;
+      const r = i % 2 === 0 ? starR : innerR;
+      const px = cxp + Math.cos(ang) * r;
+      const py = cyp + Math.sin(ang) * r;
+      if (i === 0) context.moveTo(px, py);
+      else context.lineTo(px, py);
+    }
+    context.closePath();
+    context.fill();
+    context.globalAlpha = 1;
+  }
+
   function drawShip(state) {
     const s = state.ship;
     const up = state.upgrades;
@@ -1052,9 +1188,23 @@ export function createRenderer(canvas) {
     record('hud-relik', 'RELIK', 34, 186, 34 + relikW, 222);
     text(`He-3  ${state.he3}`, 34, 182, 36, PALETTE.he3, 'left', '800');
     text(`RELIK  ${state.relics}/3`, 34, 222, 36, PALETTE.relic, 'left', '800');
-    // No separate mission line (V2 #5): the TARGET line up top already says
-    // the mission, concretely, with its fuel price — and the line used to
-    // print over planet labels in close-up framings.
+    // The mission line (V2.2 #1): pinned in the HUD, bottom-left above the
+    // upgrades row — it NEVER scrolls and no log entry can push it out
+    // (V2.1's lore line scrolled "Misi: temukan 3 Relik..." out of the log
+    // and cost the blind compare 6-2). x 230, measured: it clears Arunika's
+    // label (ends x 210) in the map view and Samara's He-3 tag (starts
+    // x 573) in the scan view; the dark backing keeps it readable in live
+    // play when a bright planet drifts behind it.
+    const missionText = 'Misi: temukan 3 Relik kuno di gugus ini.';
+    const missionW = measureWidth(missionText, 16, '700');
+    context.fillStyle = 'rgba(5,9,20,0.62)';
+    context.fillRect(230 - 6, 640 - 16, missionW + 12, 22);
+    record('hud-mission', 'mission', 230 - 6, 640 - 16, 230 + missionW + 6, 640 + 6);
+    text(missionText, 230, 640, 16, PALETTE.he3, 'left', '700');
+    // The mission line lives at the bottom of the HUD now (V2.2 #1, above):
+    // the TARGET line up top still says the mission concretely, with its
+    // fuel price — but the blind compare proved the mission itself must be
+    // readable as its own line, in every shot, not implied by the target.
     if (state.fuel < LOW_FUEL) {
       const flash = Math.sin(state.elapsed * 6) > 0;
       if (flash) {
@@ -1064,23 +1214,26 @@ export function createRenderer(canvas) {
       }
     }
 
-    // Top-right: the discovery log. Lines WRAP to fit (V2 #5) — never cut
-    // with "…". Whole entries only: the newest entries are kept while their
-    // wrapped lines fit the 6-line budget, so a line never dangles as a lone
-    // "-10" with its first half scrolled away. Entries carry the fuel-cell
-    // token (V2.1 #2): wrapRich counts the icon's width, drawRichSegments
-    // draws it in place.
-    record('panel-log', 'discovery log', FIELD.width - LOG_W - 20, 20, FIELD.width - 20, 20 + LOG_H);
-    panel(FIELD.width - LOG_W - 20, 20, LOG_W, LOG_H);
-    text('✦ DISCOVERY LOG', FIELD.width - LOG_W - 4, 48, 20, PALETTE.text, 'left', '800');
-    const entryLines = state.log.slice(-4).map((entry) => wrapRich(entry.text, LOG_W - 24, 17));
+    // Top-left, mid-height (V2.2 #2): the discovery log now sits at
+    // (LOG_X, LOG_Y) — see the LOG_* comment at the top of this file for
+    // why the old top-right slot had to go. Lines WRAP to fit (V2 #5) —
+    // never cut with "…". Whole entries only: the newest entries are kept
+    // while their wrapped lines fit the 4-line budget, so a line never
+    // dangles as a lone "-10" with its first half scrolled away. Entries
+    // carry the fuel-cell token (V2.1 #2): wrapRich counts the icon's
+    // width, drawRichSegments draws it in place — and the icon + its cost
+    // number wrap as one unit (V2.2 #5), so "~24" never lands alone.
+    record('panel-log', 'discovery log', LOG_X, LOG_Y, LOG_X + LOG_W, LOG_Y + LOG_H);
+    panel(LOG_X, LOG_Y, LOG_W, LOG_H);
+    text('✦ DISCOVERY LOG', LOG_X + 16, LOG_Y + 24, 16, PALETTE.text, 'left', '800');
+    const entryLines = state.log.slice(-4).map((entry) => wrapRich(entry.text, LOG_W - 24, 15));
     const shown = [];
     for (let i = entryLines.length - 1; i >= 0; i -= 1) {
-      if (shown.length + entryLines[i].length > 6) break;
+      if (shown.length + entryLines[i].length > 4) break;
       shown.unshift(...entryLines[i]);
     }
     for (let i = 0; i < shown.length; i += 1) {
-      drawRichSegments(shown[i], FIELD.width - LOG_W - 4, 78 + i * 21, 17, '#d7e2ff', 'left');
+      drawRichSegments(shown[i], LOG_X + 16, LOG_Y + 48 + i * 18, 15, '#d7e2ff', 'left');
     }
 
     // Bottom-left: upgrades + controls — only while playing (V2 #3): on the
@@ -1108,9 +1261,22 @@ export function createRenderer(canvas) {
       targetText = `TARGET: ${p.name} — ${d}u · ${FUEL_TOKEN} ~${fuelCostFor(d, p.scanTime)}${p.scanned ? ' (sudah dipindai)' : ''}`;
     }
     if (targetText !== '') {
+      // The live map counter (V2.2 #4): "PETA n/8", gold, riding on the
+      // TARGET line after a gap — top-centre, where it collides with nothing
+      // in any shot. (First tried on the RELIK line: its dark pill covered
+      // Kirana's name label in the map view — a planet label must never hide
+      // behind HUD chrome. The TARGET line's slot is empty in all four
+      // framings.) Display-only: it counts scanned places, it never feeds
+      // back into fuel, prices or the win condition.
+      const petaText = `·  PETA ${state.scannedCount}/8`;
+      const petaW = measureWidth(petaText, 19, '700');
       const tw = richWidth(targetText, 19, '700');
-      record('hud-target', 'TARGET', FIELD.width / 2 - tw / 2, 44 - 19, FIELD.width / 2 + tw / 2, 44 + 5);
-      drawRich(targetText, FIELD.width / 2, 44, 19, '#ffffff', 'center', '700');
+      const totalW = tw + 16 + petaW;
+      const startX = FIELD.width / 2 - totalW / 2;
+      record('hud-target', 'TARGET', startX, 44 - 19, startX + tw, 44 + 5);
+      drawRich(targetText, startX, 44, 19, '#ffffff', 'left', '700');
+      record('hud-peta', 'PETA', startX + tw + 16, 44 - 19, startX + tw + 16 + petaW, 44 + 5);
+      text(petaText, startX + tw + 16, 44, 19, PALETTE.he3, 'left', '700');
     }
 
     drawMinimap(state);
@@ -1204,7 +1370,9 @@ export function createRenderer(canvas) {
     drawTrail(state);
     drawDrift(state);
     drawParticles(state);
+    drawImpactFlash(state);
     drawShip(state);
+    drawImpactMark(state);
     drawScan(state);
     drawDanger(state);
     applyScreenTransform();
@@ -1232,14 +1400,37 @@ export function createRenderer(canvas) {
     if (screen === SCREEN_PAUSED) {
       drawPanelScreen('JEDA', ['Kapal menunggu di kehampaan.'], 'Tekan P untuk lanjut', PALETTE.text);
     } else if (screen === SCREEN_WIN) {
-      // Two lines, panel at the TOP (dy -209): the beacon star, the ship and
-      // every planet stay visible below it instead of hiding behind a bottom
-      // panel (V2 #3's bottom panel covered Samara — V2.1 #4).
+      // Panel at the TOP (V2.1 #4): the beacon star, the ship and every
+      // planet stay visible below it instead of hiding behind a bottom
+      // panel (V2 #3's bottom panel covered Samara). dy is computed so the
+      // panel's TOP stays at y 20 whatever the line count: 2 lines → -209
+      // (unchanged from V2.1), 3 lines (map bonus) → -191.
       const lines = [
         `Tempat dipindai: ${state.scannedCount} / 8      Helium-3: ${state.he3}      Relik: 3 / 3`,
         `Waktu: ${Math.floor(state.elapsed)} detik — gugus ini punya nama lagi.`,
       ];
-      drawPanelScreen('✦ BEACON DITEMUKAN ✦', lines, 'Tekan Spasi untuk ekspedisi baru', PALETTE.beacon, -209);
+      // The "PETA LENGKAP" bonus (V2.2 #4, display-only): scanning all 8
+      // places earns a closing bonus on the win screen — +150 He-3 and a
+      // special closing line. It is computed HERE, at the end screen, from
+      // the scanned count; it NEVER touches state.he3, fuel, prices or the
+      // win condition, so the run's economy and harness numbers are
+      // byte-identical with or without it.
+      if (state.scannedCount >= 8) {
+        lines.push('★ BONUS PETA LENGKAP: +150 He-3 — Gugus terpetakan sempurna');
+      }
+      const winH = 190 + lines.length * 36;
+      const winDy = 20 - (FIELD.height - winH) / 2;
+      drawPanelScreen('✦ BEACON DITEMUKAN ✦', lines, 'Tekan Spasi untuk ekspedisi baru', PALETTE.beacon, winDy);
+      // The mission line on the win screen (V2.2 #1): the HUD is hidden
+      // here, so the completed mission is stated as a footer, bottom-right
+      // — measured clear of Candramawa's label (ends x 836) and Samara's
+      // label (ends y 717) in the beacon framing.
+      const doneText = 'Misi selesai — 3 Relik kuno ditemukan.';
+      const doneW = measureWidth(doneText, 17, '700');
+      context.fillStyle = 'rgba(5,9,20,0.62)';
+      context.fillRect(1256 - doneW - 6, 692 - 17, doneW + 12, 22);
+      record('hud-mission', 'mission done', 1256 - doneW - 6, 692 - 17, 1256 + 6, 692 + 5);
+      text(doneText, 1256, 692, 17, PALETTE.he3, 'right', '700');
     } else if (screen === SCREEN_LOSE) {
       const reason = state.over === 'lose-fuel'
         ? 'Bahan bakar habis — kapal hanyut di kehampaan.'

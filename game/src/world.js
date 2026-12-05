@@ -88,6 +88,10 @@ export function createWorld(random) {
     beacon: { revealed: false, x: BEACON.x, y: BEACON.y, r: BEACON.r },
     over: null, // 'win' | 'lose-fuel' | 'lose-hull'
     elapsed: 0,
+    // V2.2 #3: remember where/when the hit happened for the impact
+    // flash + "HULL -10" presentation (display-only) — including the
+    // rock itself, so the renderer can ring the very rock that hit.
+    lastHit: null, // { x, y, t, rockX, rockY, rockR } | null
     target: 1, // planet index the mission line points at
     refuelling: false,
     anomalyWarning: false,
@@ -199,6 +203,7 @@ export function createWorld(random) {
     state.beacon = { revealed: false, x: BEACON.x, y: BEACON.y, r: BEACON.r };
     state.over = null;
     state.elapsed = 0;
+    state.lastHit = null;
     state.target = 1;
     state.refuelling = false;
     state.anomalyWarning = false;
@@ -468,6 +473,13 @@ export function createWorld(random) {
         ship.invulnerable = SHIP.invulnerable;
         ship.vx = -ship.vx * 0.6 + (ship.x - a.x) * 2;
         ship.vy = -ship.vy * 0.6 + (ship.y - a.y) * 2;
+        // V2.2 #3: remember where/when the hit happened for the impact
+        // flash + "HULL -10" presentation (display-only) — including the
+        // rock itself, so the renderer can ring the very rock that hit.
+        state.lastHit = {
+          x: ship.x, y: ship.y, t: state.elapsed,
+          rockX: a.x, rockY: a.y, rockR: a.r,
+        };
         burst(ship.x, ship.y, '#ff8a5a', 14, 110);
         // One warning per run of hits: repeated identical lines flood the log.
         const last = state.log[state.log.length - 1];

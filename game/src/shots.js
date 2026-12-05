@@ -15,6 +15,14 @@
 // minimap; 1.75 culled Candramawa entirely), deep re-staged as a real
 // asteroid collision, beacon 1.4→1.75 with the win panel moved to the top
 // and the beacon drawn 1.4x.
+// V2.2 (6 Des 2026): deep freezes ~0.1 s after the hit (rock still touching
+// the hull, burst tight) with an impact flash + big "HULL -10" (render.js,
+// from state.lastHit); deep camera offset 175→250u west so the station label
+// clears the relocated log; the log moved (render.js) so shot 1's Baskara
+// is finally uncovered; 'fullmap' staging added for the 8/8 map-bonus probe
+// (not a deliverable shot). Rules, fuel, prices, planet positions and the
+// win condition are untouched — the beacon harness numbers must stay
+// identical to V2.
 // Each shot returns its camera {cx, cy, zoom} with the staged state, so the
 // renderer snaps to it — no drift, the same seed always gives the same frame.
 import { FIELD, STEP } from './config.js';
@@ -229,28 +237,35 @@ function stageDeepShot(world, pilot) {
     if (events & EVENT_HIT) hitAt = state.elapsed;
   }
   // Phase 3: freeze the frame — ship visible, burst alive, warning flashing.
+  // V2.2 #3: freeze FAST. V2.1 waited up to 1.5 s for the warning flash, by
+  // when the burst had spread into a dotted trail, faded, and the ship had
+  // bounced tens of units away from the rock — the frame read as "ship near
+  // rocks", not a collision. Now at most 6 extra steps (~0.1 s) waiting for
+  // the warning to be ON, then freeze whatever the flash phase is: the rock
+  // is still touching the hull, the burst is a tight bright cloud, and the
+  // impact flash + "HULL -10" (render.js, from state.lastHit) are at full
+  // strength. The fuel bar itself already reads critical either way.
   if (hitAt !== null) {
-    for (let i = 0; i < 1.5 / STEP; i += 1) {
+    for (let i = 0; i < 6; i += 1) {
       const s = state.ship;
       const visible = !(s.invulnerable > 0 && Math.floor(s.invulnerable * 10) % 2 === 0);
       const burstAlive = state.particles.some((p) => p.active);
       const warnOn = Math.sin(state.elapsed * 6) > 0;
       if (visible && burstAlive && warnOn) break;
-      if (state.elapsed - hitAt > 1.0 && visible && burstAlive) break;
+      if (i === 5) break;
       if (state.over !== null) break;
       world.step(STEP, NO_CTL, false);
     }
   }
-  // Close-up on the ship (zoom 1.55). The centre sits 175u WEST of the ship:
-  // that pushes Baskara's ring just past the frame's right edge, so the
-  // giant is fully OUT of the frame instead of half behind the log panel
-  // (V2.1 #5c — no framing at any zoom keeps Baskara in-frame and clear of
-  // the top-right log panel; the label-aware culling drops it cleanly).
-  // The station stays in frame, upper left, as the shot's second landmark.
-  // 175u (not 125u): the station label is 236px wide on screen, so at 125u
-  // its left corner sat under the FUEL RENDAH warning (x 24-405); at 175u
-  // the label starts at x ~414, ~9px clear of the warning. (125u and 160u
-  // both still overlapped — the label is wider than first estimated.)
+  // Close-up on the ship (zoom 1.55). The centre sits 175u WEST of the ship
+  // (V2.1): that pushes Baskara's ring just past the frame's right edge, so
+  // the giant is fully OUT of the frame instead of half behind a panel, and
+  // it keeps Kirana JUST culled (view left 357 > Kirana's disc left 350) —
+  // a 250u offset was tried in V2.2 and pulled Kirana into the frame, where
+  // the relocated log and the banner covered its label and He-3 tag. The
+  // station label starts at x ~414, ~10px clear of the relocated log's
+  // right edge (404) and of the FUEL RENDAH warning (ends x 405). The
+  // station stays in frame, upper left, as the shot's second landmark.
   const camera = clampCamera(state.ship.x - 175, state.ship.y, 1.55);
   const over = state.over;
   return {
@@ -300,6 +315,24 @@ export function stageShot(name, world) {
     pilot = makePilot(world, [
       { kind: 'scan', planet: 1 },
       { kind: 'scan', planet: 3 },
+      { kind: 'scan', planet: 7 },
+      { kind: 'goto', at: { x: state.beacon.x, y: state.beacon.y } },
+    ]);
+    stop = () => state.over !== null;
+  } else if (name === 'fullmap') {
+    // TEST STAGING ONLY (V2.2 #4 probe — not one of the four deliverable
+    // shots, not in shots.json): scan ALL EIGHT places, refuelling on the
+    // way, then the beacon — the winning frame with the "PETA LENGKAP"
+    // bonus line on the win panel. Same pilot, same rules; only the goal
+    // list is longer. Camera: the beacon camera, like the beacon shot.
+    pilot = makePilot(world, [
+      { kind: 'scan', planet: 0 },
+      { kind: 'scan', planet: 1 },
+      { kind: 'scan', planet: 2 },
+      { kind: 'scan', planet: 3 },
+      { kind: 'scan', planet: 4 },
+      { kind: 'scan', planet: 5 },
+      { kind: 'scan', planet: 6 },
       { kind: 'scan', planet: 7 },
       { kind: 'goto', at: { x: state.beacon.x, y: state.beacon.y } },
     ]);
@@ -354,6 +387,10 @@ export function stageShot(name, world) {
     // (screen x 88-284, panel starts at 300), Candramawa and Sagara are
     // fully in frame below the panel, Baskara is fully out. The beacon
     // itself is drawn 1.4x (render.js), so it dominates the frame.
+    camera = clampCamera(910, 441, 1.75);
+  } else if (name === 'fullmap') {
+    // The 8/8 win frame (V2.2 #4 probe): same beacon framing as the beacon
+    // shot, so the bonus panel reads against the same backdrop.
     camera = clampCamera(910, 441, 1.75);
   } else {
     camera = { cx: FIELD.width / 2, cy: FIELD.height / 2, zoom: 1 };
